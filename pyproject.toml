@@ -7,10 +7,16 @@ authors = [
     { name = "Santhosh Datturi", email = "santhoshdatturi.dev@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "boto3>=1.44.22",
+    "httpx>=0.29.0",
+    "pydantic-settings>=2.16.4",
+    "temporalio>=1.38.0",
+]
 
 [project.scripts]
-runtime = "runtime:main"
+circulex-agent-runtime = "runtime.main:main"
+runtime = "runtime.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]

@@ -1,6 +1,8 @@
 # Circulex Agent Runtime Architecture
 
-This document outlines the recommended agent framework, inter-agent communication, coding-agent integration, and sandbox boundaries for `circulex-agent-runtime`.
+This document outlines the recommended agent framework, inter-agent communication, coding-agent integration, and backend ↔ sandbox boundaries for `circulex-agent-runtime`.
+
+For the detailed internal runtime design (EC2 host directory layout, `src/runtime/` module structure, stage checkpointing, prompt versioning, data classification, and `strands-agents-evals`), see [`RUNTIME_DESIGN.md`](./RUNTIME_DESIGN.md).
 
 ---
 
@@ -163,7 +165,9 @@ Temporal Activity (polled on queue: sandbox-{circular_id})
   - **A2A** handles **agent-to-agent** delegation and artifact exchange (`Supervisor` ↔ `Circular Interpreter` ↔ `Policy Mapper`).
   - **MCP** handles **agent-to-system** data access (reading bank parameters, policies, and maker-checker analyst inputs).
 - **Deterministic Verification:** Never rely on the LLM/coding agent to self-report test results or format the final PR. Deterministic Python code re-runs the test/backtest suite, captures metrics, uploads artifacts to S3, pushes commits, and creates the PR with full compliance evidence.
-- **Strict Backend Boundary (Token Minting Only):** `circulex-agent-runtime` communicates workflow results and opened PR metadata (`PullRequestResult`) back through Temporal activity outputs/heartbeats and S3 artifacts. Its **only** direct HTTP call to `circulex-backend` is `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/github-token` (authenticated with `SANDBOX_API_JWT`) to fetch on-demand, 1-hour, repository-scoped GitHub App installation tokens.
+- **Strict Backend Boundary (Token & MCP Config Calls Only):** `circulex-agent-runtime` communicates workflow results and opened PR metadata (`PullRequestResult`) back through Temporal activity outputs/heartbeats and bank-facing S3 compliance reports (`reports/{team_id}/{circular_id}/...`). Its **only** direct HTTP calls to `circulex-backend` (authenticated with `SANDBOX_API_JWT`) are:
+  - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/github-token` — fetches on-demand, 1-hour, repository-scoped GitHub App installation tokens.
+  - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/mcp-servers` — fetches active team MCP server endpoints and resolved outbound auth headers for the outer runtime's MCP client.
 
 ---
 

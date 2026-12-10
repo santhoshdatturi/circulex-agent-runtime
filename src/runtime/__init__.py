@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from circulex-agent-runtime!")
+from runtime.main import main
+
+__all__ = ["main"]
