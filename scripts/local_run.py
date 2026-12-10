@@ -1,0 +1,584 @@
+"""
+Local entrypoint to test the full Circulex agent pipeline without Temporal, EC2,
+S3, or GitHub.
+
+Usage:
+    uv run python scripts/local_run.py
+    uv run python scripts/local_run.py --coding-mode mock
+    uv run python scripts/local_run.py --circular path/to/circular.pdf --repo path/to/repo1
+"""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import socket
+import stat
+import sys
+import threading
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import override
+from unittest.mock import patch
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from strands import Agent, tool
+
+from runtime.agents.coding_runner import CodingRunner
+from runtime.agents.model_factory import build_model
+from runtime.config import ModelTier, settings
+from runtime.infra.backend_client import BackendSandboxClient
+from runtime.infra.git_ops import GitOpsClient, _ensure_circulex_excluded, run_git
+from runtime.infra.github_pr import GitHubPrClient
+from runtime.pipeline import compliance_pipeline as cp_module
+from runtime.pipeline.verifier import run_command_checked, verify_repository
+from runtime.schemas.reports import CommandCheckResult
+from runtime.schemas.temporal import (
+    RunCompliancePipelineInput,
+    SandboxMcpServer,
+    TargetRepositorySpec,
+)
+
+_SAMPLE_CIRCULAR = """# RBI Master Direction Update: Cash Transaction Reporting (2026)
+
+## Clause 3.1: Cash Reporting Threshold
+All regulated entities shall lower the single-transaction cash reporting threshold
+from INR 100,000 to **INR 50,000** effective immediately.
+
+| Rule Code | Previous Limit | Revised Limit | Currency |
+| :--- | :--- | :--- | :--- |
+| AML-CTR-01 | 100,000 | 50,000 | INR |
+
+## Clause 3.2: Reporting Payload Field
+Transaction reporting payloads must include `"threshold_currency": "INR"` alongside
+the existing `"reporting_required"` flag.
+"""
+
+_SAMPLE_CORE_RULES_PY = """AML_CASH_LIMIT = 100_000
+
+
+def requires_reporting(amount: int) -> bool:
+    return amount >= AML_CASH_LIMIT
+"""
+
+_SAMPLE_CORE_RULES_TEST = """from rules import requires_reporting
+
+
+def test_requires_reporting_threshold() -> None:
+    assert requires_reporting(100_000) is True
+    assert requires_reporting(40_000) is False
+"""
+
+_SAMPLE_REPORTING_PY = """def build_ctr_payload(amount: int, required: bool) -> dict[str, object]:
+    return {
+        "amount": amount,
+        "reporting_required": required,
+    }
+"""
+
+_SAMPLE_REPORTING_TEST = """from formatter import build_ctr_payload
+
+
+def test_build_ctr_payload() -> None:
+    payload = build_ctr_payload(60_000, True)
+    assert payload["reporting_required"] is True
+"""
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _ReadyUvicornServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, ready_event: threading.Event) -> None:
+        super().__init__(config)
+        self._ready_event = ready_event
+
+    @override
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self._ready_event.set()
+
+
+@contextlib.asynccontextmanager
+async def _local_mcp_server() -> AsyncGenerator[SandboxMcpServer]:
+    mcp = MCPServer("circulex-local-bank-mcp")
+
+    @mcp.tool()
+    def get_bank_policies() -> str:
+        """Return current bank AML/KYC compliance policies."""
+        return json.dumps(
+            {
+                "AML-CTR-01": {
+                    "repository": "local-bank/core-rules",
+                    "file": "rules.py",
+                    "symbol": "AML_CASH_LIMIT",
+                    "current_value": 100_000,
+                },
+                "CTR-PAYLOAD-01": {
+                    "repository": "local-bank/reporting-svc",
+                    "file": "formatter.py",
+                    "symbol": "build_ctr_payload",
+                    "fields": ["amount", "reporting_required"],
+                },
+            },
+            indent=2,
+        )
+
+    @mcp.tool()
+    def get_maker_checker_params() -> str:
+        """Return compliance analyst maker-checker parameters."""
+        return json.dumps(
+            {"effective_immediately": True, "currency": "INR", "new_limit": 50_000}
+        )
+
+    port = _find_free_port()
+    app = mcp.streamable_http_app()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    ready = threading.Event()
+    server = _ReadyUvicornServer(config, ready)
+
+    # Run uvicorn on its own daemon thread/event loop so synchronous MCPClient.__enter__
+    # in PolicyMapperAgent never deadlocks the server or blocks Ctrl+C.
+    thread = threading.Thread(
+        target=asyncio.run,
+        args=(server.serve(),),
+        name="local-mcp-server",
+        daemon=True,
+    )
+    thread.start()
+    await asyncio.to_thread(ready.wait, 10.0)
+    if not ready.is_set():
+        server.should_exit = True
+        raise RuntimeError("Local mock MCP server failed to start within 10s.")
+
+    try:
+        yield SandboxMcpServer(
+            id="local-mcp-1",
+            name="core_banking",
+            url=f"http://127.0.0.1:{port}/mcp",
+            transport="streamable_http",
+            headers={},
+        )
+    finally:
+        server.should_exit = True
+        await asyncio.to_thread(thread.join, 2.0)
+
+
+async def _init_git_repo(repo_dir: Path, files: dict[str, str]) -> None:
+    def _write_files() -> bool:
+        if (repo_dir / ".git").exists():
+            return False
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        for rel_path, content in files.items():
+            target = repo_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return True
+
+    if not await asyncio.to_thread(_write_files):
+        return
+    await run_git(["init", "-b", "main"], cwd=repo_dir)
+    await run_git(["config", "user.name", "Local Bank"], cwd=repo_dir)
+    await run_git(["config", "user.email", "bank@local.test"], cwd=repo_dir)
+    await run_git(["add", "-A"], cwd=repo_dir)
+    await run_git(["commit", "-m", "chore: initial bank baseline"], cwd=repo_dir)
+
+
+async def _scaffold_sample_inputs(root: Path) -> tuple[Path, list[Path]]:
+    circular_path = root / "sample_circular.md"
+    if not circular_path.exists():
+        circular_path.parent.mkdir(parents=True, exist_ok=True)
+        circular_path.write_text(_SAMPLE_CIRCULAR, encoding="utf-8")
+
+    workspace = root / "workspace"
+    core_repo = workspace / "core-rules"
+    reporting_repo = workspace / "reporting-svc"
+
+    await _init_git_repo(
+        core_repo,
+        {
+            "rules.py": _SAMPLE_CORE_RULES_PY,
+            "tests/test_rules.py": _SAMPLE_CORE_RULES_TEST,
+        },
+    )
+    await _init_git_repo(
+        reporting_repo,
+        {
+            "formatter.py": _SAMPLE_REPORTING_PY,
+            "tests/test_formatter.py": _SAMPLE_REPORTING_TEST,
+        },
+    )
+    return circular_path, [core_repo, reporting_repo]
+
+
+class _LocalBackendStub(BackendSandboxClient):
+    def __init__(self, mcp_servers: list[SandboxMcpServer]) -> None:
+        super().__init__(
+            backend_api_url="http://127.0.0.1:0/v1",
+            circular_id=settings.CIRCULAR_ID,
+            sandbox_api_jwt="local-jwt",
+        )
+        self._mcp_servers = mcp_servers
+
+    @override
+    async def get_mcp_servers(self) -> list[SandboxMcpServer]:
+        return list(self._mcp_servers)
+
+    @override
+    async def get_token_for_repository(self, full_name: str) -> str:
+        return f"local-token-{full_name}"
+
+
+class _LocalGitOps(GitOpsClient):
+    def __init__(self, *, workspace_dir: Path, source_repos: dict[str, Path]) -> None:
+        super().__init__(workspace_dir=workspace_dir)
+        self._source_repos = source_repos
+
+    @override
+    async def clone_or_checkout(
+        self,
+        *,
+        full_name: str,
+        default_branch: str,
+        branch_name: str,
+        token: str,
+    ) -> Path:
+        repo_dir = self.repo_path_for(full_name)
+        src = self._source_repos[full_name]
+        if src.resolve() != repo_dir.resolve() and not (repo_dir / ".git").exists():
+            await asyncio.to_thread(shutil.copytree, src, repo_dir)
+        await run_git(["checkout", "-B", branch_name], cwd=repo_dir)
+        await run_git(["config", "user.name", "Circulex Local"], cwd=repo_dir)
+        await run_git(["config", "user.email", "local@circulex.ai"], cwd=repo_dir)
+        await _ensure_circulex_excluded(repo_dir)
+        return repo_dir
+
+    @override
+    async def commit_and_push(
+        self,
+        repo_dir: Path,
+        *,
+        branch_name: str,
+        message: str,
+        token: str,
+    ) -> bool:
+        await _ensure_circulex_excluded(repo_dir)
+        await run_git(["add", "-A"], cwd=repo_dir)
+        staged = await run_git(["diff", "--cached", "--name-only"], cwd=repo_dir)
+        if not staged.strip():
+            return False
+        await run_git(["commit", "-m", message], cwd=repo_dir)
+        return True
+
+
+class _DryRunPrClient(GitHubPrClient):
+    @override
+    async def ensure_pull_request(
+        self,
+        *,
+        full_name: str,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+        token: str,
+    ) -> tuple[int, str]:
+        print("\n" + "=" * 72)
+        print(f"[DRY-RUN PR] {full_name} ({head_branch} -> {base_branch})")
+        print(f"Title: {title}\n")
+        print(body)
+        print("=" * 72 + "\n")
+        return 1, f"local://preview/{full_name}/pull/1"
+
+
+class _LocalCodingRunner(CodingRunner):
+    def __init__(self, *, mode: str) -> None:
+        super().__init__()
+        self._mode = mode
+
+    @override
+    async def run(
+        self,
+        task_markdown: str,
+        *,
+        timeout_seconds: float = 1800.0,
+    ) -> CommandCheckResult:
+        if self._mode == "box":
+            return await super().run(task_markdown, timeout_seconds=timeout_seconds)
+
+        task_file = await self.write_task_file(task_markdown)
+        if self._mode == "goose":
+            rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
+            return await run_command_checked(
+                ["goose", "run", "--no-session", "-i", rel_task],
+                cwd=settings.workspace_dir,
+                timeout_seconds=timeout_seconds,
+            )
+
+        if self._mode == "mock":
+            core_rules = settings.workspace_dir / "core-rules" / "rules.py"
+            if core_rules.exists():
+                core_rules.write_text(
+                    "AML_CASH_LIMIT = 50_000\n\n\n"
+                    "def requires_reporting(amount: int) -> bool:\n"
+                    "    return amount >= AML_CASH_LIMIT\n",
+                    encoding="utf-8",
+                )
+            formatter = settings.workspace_dir / "reporting-svc" / "formatter.py"
+            if formatter.exists():
+                formatter.write_text(
+                    "def build_ctr_payload(amount: int, required: bool) -> dict[str, object]:\n"
+                    '    return {\n        "amount": amount,\n'
+                    '        "reporting_required": required,\n'
+                    '        "threshold_currency": "INR",\n    }\n',
+                    encoding="utf-8",
+                )
+            return CommandCheckResult(command=["mock-coding"], exit_code=0)
+
+        # `strands` mode: run a workspace-scoped Strands Agent to implement task.md
+        workspace = settings.workspace_dir.resolve()
+
+        def _safe_path(rel_path: str) -> Path:
+            candidate = (workspace / rel_path).resolve()
+            if not candidate.is_relative_to(workspace):
+                raise ValueError(f"Path escapes workspace: {rel_path}")
+            return candidate
+
+        @tool
+        def list_workspace_files() -> str:
+            """List all files inside the global workspace (excluding .git)."""
+            files = [
+                p.relative_to(workspace).as_posix()
+                for p in sorted(workspace.rglob("*"))
+                if p.is_file() and ".git" not in p.parts
+            ]
+            return "\n".join(files)
+
+        @tool
+        def read_workspace_file(relative_path: str) -> str:
+            """Read a file inside the global workspace."""
+            return _safe_path(relative_path).read_text(encoding="utf-8")
+
+        @tool
+        def write_workspace_file(relative_path: str, content: str) -> str:
+            """Write updated content to a file inside the global workspace."""
+            target = _safe_path(relative_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return f"Wrote {relative_path}"
+
+        agent = Agent(
+            model=build_model(ModelTier.CODING, temperature=0.0),
+            tools=[list_workspace_files, read_workspace_file, write_workspace_file],
+            system_prompt=(
+                "You are a compliance coding agent working inside the global workspace. "
+                "Inspect the repositories, implement every step in the task, and update tests."
+            ),
+            callback_handler=None,
+        )
+        await agent.invoke_async(
+            f"Implement the following specification across the workspace repositories:\n\n{task_markdown}"
+        )
+        return CommandCheckResult(command=["strands-coding"], exit_code=0)
+
+
+async def _run_local(
+    *,
+    root: Path,
+    circular_path: Path | None,
+    repo_paths: list[Path] | None,
+    coding_mode: str,
+    mcp_url: str | None,
+    circular_id: str,
+) -> None:
+    os.environ["CIRCULEX_ROOT_DIR"] = str(root)
+    os.environ["CIRCULAR_ID"] = circular_id
+    settings.CIRCULEX_ROOT_DIR = root
+    settings.CIRCULAR_ID = circular_id
+
+    if circular_path is not None and repo_paths is not None:
+        resolved_circular = circular_path
+        resolved_repos = repo_paths
+    else:
+        resolved_circular, resolved_repos = await _scaffold_sample_inputs(root)
+
+    source_repos = {f"local-bank/{p.name}": p for p in resolved_repos}
+    repo_specs = [
+        TargetRepositorySpec(
+            repository_id=f"local-repo-{idx}",
+            github_repo_id=idx,
+            full_name=f"local-bank/{p.name}",
+            default_branch="main",
+            github_installation_id=1,
+        )
+        for idx, p in enumerate(resolved_repos, start=1)
+    ]
+
+    async def _local_download(_key: str, dest_dir: Path) -> Path:
+        def _copy() -> Path:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            target = dest_dir / resolved_circular.name
+            shutil.copy2(resolved_circular, target)
+            return target
+
+        return await asyncio.to_thread(_copy)
+
+    async def _local_upload(local_path: Path, **kwargs: object) -> str:
+        print(f"[LOCAL REPORT] Saved bank-facing report to: {local_path}")
+        return f"local://{kwargs.get('circular_id')}/{local_path.name}"
+
+    async def _noop_toolchain(_repo_dir: Path) -> list[CommandCheckResult]:
+        return []
+
+    async def _local_verify(
+        repo_dir: Path, *, repo_full_name: str, git_ops: GitOpsClient, **_kw: object
+    ) -> object:
+        return await verify_repository(
+            repo_dir,
+            repo_full_name=repo_full_name,
+            git_ops=git_ops,
+            commands=[[sys.executable, "-m", "pytest"]],
+        )
+
+    async with _local_mcp_server() as mock_mcp:
+        mcp_servers = (
+            [
+                SandboxMcpServer(
+                    id="custom-mcp",
+                    name="bank_mcp",
+                    url=mcp_url,
+                    transport="streamable_http",
+                    headers={},
+                )
+            ]
+            if mcp_url
+            else [mock_mcp]
+        )
+
+        with (
+            patch.object(cp_module, "download_circular", _local_download),
+            patch.object(cp_module, "upload_report_file", _local_upload),
+            patch.object(cp_module, "prepare_repo_toolchain", _noop_toolchain),
+            patch.object(cp_module, "verify_repository", _local_verify),
+        ):
+            results = await cp_module.run_compliance_pipeline_impl(
+                RunCompliancePipelineInput(
+                    circular_id=circular_id,
+                    s3_object_key=f"circulars/local-team/{resolved_circular.name}",
+                    repositories=repo_specs,
+                ),
+                backend=_LocalBackendStub(mcp_servers),
+                git_ops=_LocalGitOps(
+                    workspace_dir=settings.workspace_dir, source_repos=source_repos
+                ),
+                pr_client=_DryRunPrClient(),
+                coding_runner=_LocalCodingRunner(mode=coding_mode),
+            )
+
+    print(f"\nCompleted local run! Opened {len(results)} dry-run PR(s):")
+    for pr in results:
+        print(f"  - {pr.branch_name} -> {pr.pr_url}")
+
+
+def _remove_readonly(func: object, path: str, _exc: BaseException) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    if callable(func):
+        func(path)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="uv run python scripts/local_run.py",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Run the Circulex compliance agent pipeline locally without Temporal, EC2, S3, or GitHub.\n"
+            "\n"
+            "When --circular and --repo are omitted, a sample RBI-style circular and two local\n"
+            "Git repositories (core-rules, reporting-svc) are scaffolded under --root-dir, along\n"
+            "with an in-process loopback Bank MCP server."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  # Run end-to-end with auto-scaffolded sample circular, 2 repos, and Strands coding agent\n"
+            "  uv run python scripts/local_run.py --reset\n"
+            "\n"
+            "  # Smoke-test pipeline wiring offline without LLM coding calls\n"
+            "  uv run python scripts/local_run.py --reset --coding-mode mock\n"
+            "\n"
+            "  # Run against your own circular PDF/DOCX and local Git repositories\n"
+            "  uv run python scripts/local_run.py --circular path/to/circular.pdf --repo path/to/repo1 --repo path/to/repo2\n"
+            "\n"
+            "  # Connect to a real remote/local streamable_http MCP server\n"
+            "  uv run python scripts/local_run.py --mcp-url http://127.0.0.1:9000/mcp\n"
+            "\n"
+            "Required .env / environment variables (for strands/goose/box modes):\n"
+            "  AI_GATEWAY_URL, AI_GATEWAY_API_KEY, MODEL_REASONING, MODEL_EXTRACTION, MODEL_CODING"
+        ),
+    )
+    parser.add_argument(
+        "--circular",
+        metavar="PATH",
+        help="Path to a local PDF, DOCX, or MD regulatory circular (default: auto-scaffold sample).",
+    )
+    parser.add_argument(
+        "--repo",
+        action="append",
+        metavar="PATH",
+        help="Path to a local Git repository (repeatable; default: auto-scaffold 2 sample repos).",
+    )
+    parser.add_argument(
+        "--coding-mode",
+        choices=("strands", "mock", "goose", "box"),
+        default="strands",
+        help=(
+            "Coding agent backend: 'strands' (workspace-scoped Strands agent, default), "
+            "'mock' (deterministic sample patch), 'goose' (local Goose CLI), or "
+            "'box' (Linux/WSL strands-agents/box + Goose)."
+        ),
+    )
+    parser.add_argument(
+        "--mcp-url",
+        metavar="URL",
+        help="Optional streamable_http Bank MCP server URL (default: built-in loopback mock MCP).",
+    )
+    parser.add_argument(
+        "--circular-id",
+        default="local-circ-001",
+        metavar="ID",
+        help="Circular identifier used for branch/checkpoint naming (default: local-circ-001).",
+    )
+    parser.add_argument(
+        "--root-dir",
+        default=".local_sandbox",
+        metavar="DIR",
+        help="Local sandbox root for circulars, checkpoints, reports, and workspace (default: .local_sandbox).",
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Delete --root-dir before running so checkpoints and workspace start clean.",
+    )
+    args = parser.parse_args()
+    root = Path(args.root_dir).resolve()
+    if args.reset and root.exists():
+        shutil.rmtree(root, onexc=_remove_readonly)
+    asyncio.run(
+        _run_local(
+            root=root,
+            circular_path=Path(args.circular).resolve() if args.circular else None,
+            repo_paths=[Path(r).resolve() for r in args.repo] if args.repo else None,
+            coding_mode=args.coding_mode,
+            mcp_url=args.mcp_url,
+            circular_id=args.circular_id,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

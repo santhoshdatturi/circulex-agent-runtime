@@ -1,3 +1,10 @@
+from runtime.schemas.compliance import (
+    ImplementationSpec,
+    ObligationMapping,
+    ParsedCircular,
+    RegulatoryClause,
+    RepoTaskSpec,
+)
 from runtime.schemas.reports import (
     BankComplianceReport,
     CommandCheckResult,
@@ -18,7 +25,12 @@ __all__ = [
     "ApplyPrFeedbackInput",
     "BankComplianceReport",
     "CommandCheckResult",
+    "ImplementationSpec",
+    "ObligationMapping",
+    "ParsedCircular",
     "PullRequestResult",
+    "RegulatoryClause",
+    "RepoTaskSpec",
     "RunCompliancePipelineInput",
     "SandboxGitHubTokensResponse",
     "SandboxMcpServer",

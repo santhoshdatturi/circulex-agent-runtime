@@ -19,7 +19,7 @@ For the `circulex-backend` ↔ `circulex-agent-runtime` provisioning and Tempora
 | **Strands Agents (`Supervisor`, `Interpreter`, `PolicyMapper`)** | Outer Python Runtime | Read-only reasoning, structured Pydantic extraction, and orchestration. |
 | **Git Clone, Branch, Commit, Push, PR Creation** | Outer Python Runtime | Ensures tokens never touch `.git/config` or `box`, `.circulex/` is excluded, and PRs are only opened after deterministic verification. |
 | **Repo Toolchain Setup (`mise`, `uv`, etc.)** | Outer Python Runtime | Prepares language runtimes and dependencies in `/opt/circulex/workspace/<repo>` before coding starts. |
-| **Goose / Kilo Coding Agent** | **Inside `strands-agents/box`** | Confined by `policies/dogwood.cedar` to `/opt/circulex/workspace/<repo>`, local test commands, and `box`'s LLM proxy. Zero GitHub, S3, SSM, or MCP credentials. |
+| **Goose / Kilo Coding Agent** | **Inside `strands-agents/box`** | Confined by `policies/dogwood.cedar` to the global `/opt/circulex/workspace/*`, local test commands, and AI Gateway env vars (`AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, `TEMPORAL_*` stripped). Zero GitHub, S3, SSM, or MCP credentials. |
 | **Deterministic Verification (`verifier.py`)** | Outer Python Runtime | Re-runs tests and historical backtests after Goose exits so PR evidence is never self-reported by an LLM. |
 
 ---
@@ -53,19 +53,16 @@ Each EC2 instance boots from the Ubuntu 24.04 LTS Golden AMI (`circulex-backend/
     ├── state/                           # Stage checkpoints for crash recovery & stop/start resume
     │   └── <circular_id>/
     │       ├── 01_parsed_circular.json
-    │       ├── 02_obligation_map.json
-    │       └── 03_implementation_spec.json
+    │       └── 02_implementation_spec.json
     ├── reports/                         # Generated bank-facing reports staged before S3 upload
     │   └── <circular_id>/
-    │       ├── compliance_report.json
-    │       ├── compliance_report.md
-    │       └── backtest_report.json
-    └── workspace/                       # Cloned bank repositories (persists across EC2 stop/start)
-        └── <repo_name>/
-            ├── .git/
-            │   └── info/exclude         # Contains `.circulex/` so task files are never committed
-            └── .circulex/
-                └── task.md              # Generated implementation spec handed to Goose/Kilo
+    │       └── compliance_report.json
+    └── workspace/                       # Global workspace (persists across EC2 stop/start)
+        ├── .circulex/
+        │   └── task.md                  # Global task spec outside all repo `.git` directories
+        └── <repo_name>/                 # Each target bank repo cloned here
+            └── .git/
+                └── info/exclude         # Defense-in-depth exclusion for `.circulex/`
 ```
 
 ### Persistence & Lifecycle Matrix
@@ -94,39 +91,40 @@ circulex-agent-runtime/
 ├── src/runtime/
 │   ├── __init__.py
 │   ├── main.py                     # Entrypoint: loads Settings, starts Temporal Worker
-│   ├── config.py                   # Pydantic Settings reading sandbox.env + optional SSM/env overrides
+│   ├── config.py                   # Single source of truth: Settings, ModelTier StrEnum, SSM key & model ID resolvers
 │   ├── schemas/
 │   │   ├── temporal.py             # TargetRepositorySpec, RunCompliancePipelineInput, PullRequestResult, ApplyPrFeedbackInput
-│   │   ├── compliance.py           # ParsedCircular, RegulatoryClause, ObligationMapping, ImplementationSpec
-│   │   └── reports.py              # VerificationResult, BacktestSummary, BankComplianceReport
+│   │   ├── compliance.py           # ParsedCircular, RegulatoryClause, ObligationMapping, RepoTaskSpec, ImplementationSpec
+│   │   └── reports.py              # CommandCheckResult, VerificationResult, BankComplianceReport
 │   ├── worker/
 │   │   ├── temporal_worker.py      # Connects Temporal Client, polls TEMPORAL_TASK_QUEUE
-│   │   ├── activities.py           # `run_compliance_pipeline` & `apply_pr_feedback`
+│   │   ├── activities.py           # `run_compliance_pipeline` & `apply_pr_feedback` (validates circular_id + heartbeat loop)
 │   │   └── heartbeat.py            # Async background heartbeater (every 30s < 2m heartbeat_timeout)
 │   ├── infra/
 │   │   ├── s3_client.py            # Downloads CIRCULAR_S3_KEY; uploads bank reports to S3 `reports/{team_id}/{circular_id}/`
 │   │   ├── backend_client.py       # Calls POST /v1/internal/sandboxes/{id}/github-token & /mcp-servers with SANDBOX_API_JWT
 │   │   ├── git_ops.py              # Clones repos, writes .git/info/exclude, branches `circulex/{id}`, commits, pushes
 │   │   ├── github_pr.py            # Opens/updates PRs with bank-facing compliance evidence
-│   │   └── mcp_client.py           # Connects to all active team MCP servers (`streamable_http`) & namespaces tools
+│   │   └── mcp_client.py           # Connects to all active team MCP servers (`streamable_http`) via Strands MCPClient
 │   ├── prompts/
 │   │   ├── versions.toml           # Default pinned prompt version per agent (overridable via env/SSM)
 │   │   ├── registry.py             # Loads `<agent>/v{N}.md`, parses YAML frontmatter, validates & renders variables
 │   │   ├── supervisor/v1.md
 │   │   ├── interpreter/v1.md
 │   │   ├── policy_mapper/v1.md
-│   │   └── coding_task/v1.md       # Renders `/opt/circulex/workspace/<repo>/.circulex/task.md`
+│   │   └── coding_task/v1.md       # Renders `/opt/circulex/workspace/.circulex/task.md`
 │   ├── agents/
-│   │   ├── model_factory.py        # Resolves LLM provider (Bedrock via IAM, Anthropic, OpenAI)
-│   │   ├── supervisor.py           # Strands Supervisor Agent ("Agents as Tools" default)
-│   │   ├── interpreter.py          # Parses circular document -> ParsedCircular
-│   │   ├── policy_mapper.py        # Queries Bank MCP tools -> ObligationMapping & ImplementationSpec
-│   │   └── coding_runner.py        # Writes `.circulex/task.md` & runs `box run --policy ... -- goose run ...`
+│   │   ├── model_factory.py        # Deterministically builds `OpenAIModel` (`strands-agents[openai]`) from Settings
+│   │   ├── supervisor.py           # Optional Strands Supervisor Agent ("Agents as Tools")
+│   │   ├── interpreter.py          # Parses circular Markdown chunks -> merged `ParsedCircular`
+│   │   ├── policy_mapper.py        # Queries Bank MCP tools -> `ImplementationSpec`
+│   │   └── coding_runner.py        # Writes global `.circulex/task.md` & runs `box run ... -- goose run` at workspace root
 │   └── pipeline/
 │       ├── checkpoints.py          # Atomic JSON checkpoint read/write under `/opt/circulex/state/{circular_id}/`
-│       ├── toolchain.py            # Runs `mise install` / `uv sync` / `npm ci` for target repos
+│       ├── document_loader.py      # PDF (`pymupdf4llm`) & DOCX (`python-docx`) -> structure-preserving Markdown + chunking
+│       ├── toolchain.py            # Runs `mise install` / `uv sync` / `npm ci` / `go mod download`
 │       ├── verifier.py             # Deterministic test & historical backtest runner
-│       ├── compliance_pipeline.py  # Orchestrates initial circular -> PR flow
+│       ├── compliance_pipeline.py  # Orchestrates initial circular -> global workspace coding -> per-repo PR flow
 │       └── feedback_pipeline.py    # Orchestrates PR review feedback -> new commit flow
 ├── evals/                          # Offline AI Evals (CI / local dev; never run on production EC2)
 │   ├── datasets/                   # Golden regulatory circulars, MCP snapshots, expected clauses/mappings
@@ -161,32 +159,28 @@ Because LLM calls, `goose` runs, and backtests can take minutes without returnin
 ### 4.3 Stage Checkpointing (`pipeline/checkpoints.py`)
 If the worker or EC2 crashes mid-activity and Temporal retries `run_compliance_pipeline`, non-coding agent outputs are not lost:
 - After each major stage completes, the outer runtime atomically writes structured JSON to `/opt/circulex/state/{circular_id}/`:
-  1. `01_parsed_circular.json` (`CircularInterpreter` output)
-  2. `02_obligation_map.json` (`PolicyMapper` output + relevant MCP parameter snapshots)
-  3. `03_implementation_spec.json` (`Supervisor` repo-by-repo plan)
-- On activity entry, each stage checks whether its checkpoint file exists and matches the current `circular_id` (and input hash). If present, it loads the checkpoint instead of re-running LLM/MCP calls.
-- During `apply_pr_feedback` (potentially days later after EC2 stop/start), the runtime reuses `/opt/circulex/state/{circular_id}/02_obligation_map.json` and `/opt/circulex/workspace/<repo>` directly from the persisted EBS volume.
+  1. `01_parsed_circular.json` (`CircularInterpreterAgent` merged output across document chunks)
+  2. `02_implementation_spec.json` (`PolicyMapperAgent` obligation mappings + per-repo `RepoTaskSpec`s)
+- On activity entry, each stage checks whether its checkpoint file exists. If present, it loads the checkpoint instead of re-running LLM/MCP calls.
+- During `apply_pr_feedback` (potentially days later after EC2 stop/start), the runtime reuses `/opt/circulex/state/{circular_id}/02_implementation_spec.json` and `/opt/circulex/workspace/<repo>` directly from the persisted EBS volume.
 
 ---
 
-## 5. Multi-Agent & Coding-Agent Orchestration
+## 5. Pipeline & Multi-Agent Orchestration
 
-### 5.1 Strands "Agents as Tools" (Default)
-Inside the outer Python process, the **Supervisor** is a Strands `Agent` equipped with Python tools wrapping specialized sub-agents:
-1. `interpret_circular` (`CircularInterpreter`): Reads `/opt/circulex/circulars/{circular_id}/source.<ext>` and produces `ParsedCircular` (clauses, applicability, deadlines, rule types).
-2. `map_obligations` (`PolicyMapper`): Connects via `infra/mcp_client.py` to all active team MCP servers, reads existing bank rules/parameters and maker-checker inputs, and produces `ObligationMapping` + `ImplementationSpec`.
-3. `prepare_repo_workspace`: Clones target repos, runs `mise install` / package manager sync, and creates branch `circulex/{circular_id}`.
-4. `run_coding_agent` (`CodingRunner`): Writes `/opt/circulex/workspace/<repo>/.circulex/task.md` from `prompts/coding_task/v{N}.md` and executes `box run --policy ... -- goose run --no-session -i .circulex/task.md`, waiting for completion.
-5. `verify_repository` (`verifier.py`): Deterministically executes the repository's unit tests and historical transaction backtests, returning exit status, failing test output, and `git diff --stat`.
+### 5.1 Deterministic Outer Pipeline (Active Default)
+`compliance_pipeline.py` (`run_compliance_pipeline_impl`) orchestrates the stages deterministically so checkpointing, retries, and PR creation remain predictable:
+1. **Document Load & Extraction (`document_loader.py` + `CircularInterpreterAgent`):** Converts PDF (`pymupdf4llm`) or DOCX (`python-docx`) into structure-preserving Markdown, chunks along headings if over `60_000` chars, and merges extracted `RegulatoryClause`s by `clause_id`.
+2. **MCP Obligation Mapping (`PolicyMapperAgent`):** Connects via `infra/mcp_client.py` to all active team MCP servers and produces `ImplementationSpec` (`ObligationMapping` + `RepoTaskSpec`s).
+3. **Global Workspace Preparation:** Clones all target repos into `/opt/circulex/workspace/<repo_name>` on branch `circulex/{circular_id}` and runs `prepare_repo_toolchain`.
+4. **Global Coding & Deterministic Verification Loop (`CodingRunner` + `verifier.py`):**
+   - Writes `/opt/circulex/workspace/.circulex/task.md` covering all target repos together.
+   - Runs `box run --policy policies/dogwood.cedar -- goose run --no-session -i .circulex/task.md` with `cwd=/opt/circulex/workspace` so Goose sees cross-repo relationships.
+   - Runs `verify_repository` per repo; if any modified repo fails checks, updates `.circulex/task.md` with the deterministic failure output and retries up to `MAX_CODING_ATTEMPTS` (default `3`).
+5. **Selective PR Creation & S3 Report:** Commits, pushes, and opens PRs **only** for repositories with actual `changed_files`, then uploads `BankComplianceReport` to `s3://{bucket}/reports/{team_id}/{circular_id}/compliance_report.json`.
 
-### 5.2 Iterative Coding & Verification Loop
-`run_coding_agent` is **not** fire-and-forget:
-- After Goose exits, `Supervisor` calls `verify_repository`.
-- If tests or backtests fail, `Supervisor` updates `.circulex/task.md` with the deterministic failure output and re-invokes `run_coding_agent` (bounded by a configurable max retry count, e.g., `3` attempts per repo).
-- Only after `verify_repository` passes does `compliance_pipeline.py` stage/commit/push changes and open the GitHub PR.
-
-### 5.3 Optional A2A Expansion
-If future workloads require streaming progress or isolated local services for specialized domain agents, those agents can be wrapped with `strands.multiagent.a2a.A2AServer` on `127.0.0.1:<port>` without changing Temporal contracts or `circulex-backend`.
+### 5.2 `SupervisorAgent` ("Agents as Tools" & Optional A2A)
+`agents/supervisor.py` implements a Strands `SupervisorAgent` wrapping `interpret_circular`, `map_obligations`, `run_coding_agent`, and `verify_repository` as Strands `@tool` functions for cases where dynamic LLM-driven re-planning is desired, and can also be exposed over `strands.multiagent.a2a.A2AServer` on loopback if needed later.
 
 ---
 
@@ -215,9 +209,9 @@ If future workloads require streaming progress or isolated local services for sp
 ## 7. Sandboxing (`strands-agents/box`) & Repo Toolchains (`mise`)
 
 1. **Cedar Policy (`policies/dogwood.cedar`):**
-   - **Filesystem:** Read/write allowed **only** inside `/opt/circulex/workspace/<repo>` (and temporary language cache dirs as needed). Deny access to `/opt/circulex/sandbox.env`, `/opt/circulex/state/`, `/opt/circulex/circulars/`, `/home/ubuntu/.ssh/`, and `~/.aws/`.
-   - **Network:** Deny outbound traffic to GitHub, S3, AWS IMDS (`169.254.169.254`), `BACKEND_API_URL`, and bank MCP servers. Permit LLM calls only through `box`'s credential-injecting gateway.
-   - **Secrets:** Goose/Kilo receives no raw LLM API keys in environment variables; `box` injects provider credentials at the proxy layer.
+   - **Filesystem:** Read/write allowed **only** inside `/opt/circulex/workspace/*` (plus `/home/ubuntu/.cache/*`, `/home/ubuntu/.local/*`, `/tmp/*`). `forbid` rules explicitly block `/opt/circulex/sandbox.env*`, `/opt/circulex/state/*`, `/opt/circulex/circulars/*`, `/home/ubuntu/.ssh/*`, and `/home/ubuntu/.aws/*`.
+   - **Network:** `forbid` rules block outbound connections to AWS IMDS (`169.254.169.254`), `*github.com`, and `*amazonaws.com`.
+   - **Secrets:** `CodingRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` from the subprocess environment and passes only `GOOSE_PROVIDER=openai`, `GOOSE_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`.
 2. **Target Repo Toolchains (`pipeline/toolchain.py`):**
    - Before invoking Goose, `toolchain.py` inspects the cloned repository (`.mise.toml`, `.tool-versions`, `pyproject.toml`, `package.json`, `go.mod`, etc.) and runs `mise install` + dependency installation (`uv sync`, `npm ci`, etc.) so Goose and `verifier.py` have the exact compilers, runtimes, and test frameworks required by that bank repository.
 
@@ -270,3 +264,17 @@ AI quality is evaluated **offline in CI and local development** using **`strands
    - Before bumping an active version in `prompts/versions.toml` (e.g., `v1` → `v2`), run `uv run pytest evals/` to compare accuracy, latency, and token cost against the baseline dataset.
 4. **End-to-End Sandbox Verification (Optional CI / Staging):**
    - Runs `compliance_pipeline.py` against a synthetic bank repository + mock MCP server + local `box` policy to verify that Goose edits only allowed files, `verifier.py` passes, `.circulex/` stays untracked, and `dogwood.cedar` blocks unauthorized network/file access.
+
+---
+
+## 11. Local Testing Without Temporal
+
+Because `run_compliance_pipeline_impl` and `apply_pr_feedback_impl` are plain `async` Python functions (only `worker/activities.py` wraps them with `@activity.defn`), you can run and test the entire agent pipeline locally **without running Temporal or EC2**:
+
+1. Set local `.env` in `circulex-agent-runtime`:
+   - `CIRCULEX_ROOT_DIR=./.local_sandbox`
+   - `CIRCULAR_ID=<uuid>`
+   - `AI_GATEWAY_URL`, `AI_GATEWAY_API_KEY`, `MODEL_REASONING`, `MODEL_EXTRACTION`, `MODEL_CODING`
+   - `BACKEND_API_URL`, `SANDBOX_API_JWT`, `AWS_S3_BUCKET_NAME`, `CIRCULAR_S3_KEY` (or inject mock `backend` / `git_ops` / `pr_client` / `coding_runner` in a local runner script).
+2. Invoke `asyncio.run(run_compliance_pipeline_impl(RunCompliancePipelineInput(...)))` directly from a local script or test.
+3. To test **with** Temporal locally without EC2, run `temporal server start-dev` + `uv run circulex-agent-runtime` locally alongside `circulex-backend`.

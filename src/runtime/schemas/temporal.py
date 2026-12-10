@@ -15,6 +15,16 @@ class TargetRepositorySpec:
     github_installation_id: int
 
 
+def format_repositories(repositories: list[TargetRepositorySpec]) -> str:
+    """Format target repositories as a Markdown list for agent prompts."""
+    if not repositories:
+        return "(none)"
+    return "\n".join(
+        f"- `{r.full_name}` (default branch: `{r.default_branch}`)"
+        for r in repositories
+    )
+
+
 @dataclass
 class PullRequestResult:
     """PR metadata returned to circulex-backend for webhook correlation."""

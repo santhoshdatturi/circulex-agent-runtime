@@ -1,11 +1,9 @@
-import logging
-
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from runtime.config import settings
-from runtime.infra import s3_client
-from runtime.infra.backend_client import get_backend_client
+from runtime.pipeline.compliance_pipeline import run_compliance_pipeline_impl
+from runtime.pipeline.feedback_pipeline import apply_pr_feedback_impl
 from runtime.schemas.temporal import (
     ApplyPrFeedbackInput,
     PullRequestResult,
@@ -13,14 +11,11 @@ from runtime.schemas.temporal import (
 )
 from runtime.worker.heartbeat import heartbeat_scope
 
-logger = logging.getLogger(__name__)
 
-
-def _validate_circular_id(payload_circular_id: str) -> None:
-    if payload_circular_id != settings.CIRCULAR_ID:
+def _validate_circular_id(circular_id: str) -> None:
+    if circular_id != settings.CIRCULAR_ID:
         raise ApplicationError(
-            f"Activity circular_id {payload_circular_id!r} does not match "
-            f"sandbox CIRCULAR_ID {settings.CIRCULAR_ID!r}.",
+            f"Sandbox bound to circular {settings.CIRCULAR_ID!r}, got {circular_id!r}.",
             non_retryable=True,
         )
 
@@ -34,29 +29,11 @@ async def run_compliance_pipeline(
     run the compliance agents, verify changes, and open GitHub PRs.
     """
     _validate_circular_id(payload.circular_id)
-
     async with heartbeat_scope(
         interval_seconds=settings.HEARTBEAT_INTERVAL_SECONDS,
         initial_stage="initializing",
     ) as tracker:
-        tracker.set_stage("fetching_circular", payload.s3_object_key)
-        circular_path = await s3_client.download_circular(
-            payload.s3_object_key, settings.circulars_dir
-        )
-        logger.info("Downloaded circular %s to %s", payload.circular_id, circular_path)
-
-        tracker.set_stage("loading_mcp_servers")
-        mcp_servers = await get_backend_client().get_mcp_servers()
-        logger.info(
-            "Loaded %d active MCP server(s) for circular %s",
-            len(mcp_servers),
-            payload.circular_id,
-        )
-
-        raise NotImplementedError(
-            "Compliance pipeline stages (Git, Strands agents, and box runner) "
-            "will be wired in Phases 2-4."
-        )
+        return await run_compliance_pipeline_impl(payload, tracker=tracker)
 
 
 @activity.defn(name="apply_pr_feedback")
@@ -66,19 +43,8 @@ async def apply_pr_feedback(payload: ApplyPrFeedbackInput) -> None:
     changes on an open PR (including after EC2 stop/start resume).
     """
     _validate_circular_id(payload.circular_id)
-
     async with heartbeat_scope(
         interval_seconds=settings.HEARTBEAT_INTERVAL_SECONDS,
         initial_stage="applying_pr_feedback",
     ) as tracker:
-        tracker.set_stage(
-            "refreshing_tokens", f"{payload.repository_full_name}#{payload.pr_number}"
-        )
-        await get_backend_client().get_token_for_repository(
-            payload.repository_full_name
-        )
-
-        raise NotImplementedError(
-            "PR feedback pipeline stages (Git, Strands agents, and box runner) "
-            "will be wired in Phases 2-4."
-        )
+        await apply_pr_feedback_impl(payload, tracker=tracker)

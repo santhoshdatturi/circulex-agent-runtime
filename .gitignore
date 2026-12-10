@@ -8,3 +8,10 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Environment variables
+.env
+
+# Local sandbox test artifacts
+.local_sandbox/
+.temp/
