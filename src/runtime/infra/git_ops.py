@@ -1,0 +1,161 @@
+import asyncio
+import base64
+import os
+from pathlib import Path
+
+
+class GitCommandError(RuntimeError):
+    """Raised when a git subprocess exits non-zero (with auth headers redacted)."""
+
+
+def _encode_basic_token(token: str) -> str:
+    return base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+
+
+def _build_extraheader_arg(token: str) -> list[str]:
+    encoded = _encode_basic_token(token)
+    return [
+        "-c",
+        f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}",
+    ]
+
+
+def _redact_token(text: str, token: str | None) -> str:
+    if not token:
+        return text
+    return text.replace(token, "***").replace(_encode_basic_token(token), "***")
+
+
+async def run_git(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    token: str | None = None,
+) -> str:
+    """Execute a git command asynchronously with non-interactive env and token redaction."""
+    cmd = ["git"]
+    if token:
+        cmd.extend(_build_extraheader_arg(token))
+    cmd.extend(args)
+
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout_b, stderr_b = await proc.communicate()
+    stdout = stdout_b.decode("utf-8", errors="replace").rstrip("\r\n")
+    stderr = stderr_b.decode("utf-8", errors="replace").strip()
+
+    if proc.returncode != 0:
+        safe_err = _redact_token(stderr or stdout, token)
+        raise GitCommandError(
+            f"git {' '.join(args)} failed (exit={proc.returncode}): {safe_err}"
+        )
+    return stdout
+
+
+async def _ensure_circulex_excluded(repo_dir: Path) -> None:
+    exclude_path = repo_dir / ".git" / "info" / "exclude"
+
+    def _update() -> None:
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = (
+            exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+        )
+        if ".circulex/" in existing.splitlines():
+            return
+        prefix = (
+            f"{existing}\n" if existing and not existing.endswith("\n") else existing
+        )
+        exclude_path.write_text(f"{prefix}.circulex/\n", encoding="utf-8")
+
+    await asyncio.to_thread(_update)
+
+
+class GitOpsClient:
+    """Manages outer-runtime Git cloning, branching, excluding `.circulex/`, and pushing."""
+
+    def __init__(
+        self,
+        *,
+        workspace_dir: Path,
+        author_name: str = "Circulex Bot",
+        author_email: str = "bot@circulex.ai",
+    ) -> None:
+        self._workspace_dir = workspace_dir
+        self._author_name = author_name
+        self._author_email = author_email
+
+    def repo_path_for(self, full_name: str) -> Path:
+        repo_name = full_name.rsplit("/", maxsplit=1)[-1]
+        return self._workspace_dir / repo_name
+
+    async def clone_or_checkout(
+        self,
+        *,
+        full_name: str,
+        default_branch: str,
+        branch_name: str,
+        token: str,
+    ) -> Path:
+        """Clone `full_name` into workspace (or fetch if present) and checkout `branch_name`."""
+        await asyncio.to_thread(self._workspace_dir.mkdir, parents=True, exist_ok=True)
+        repo_dir = self.repo_path_for(full_name)
+        remote_url = f"https://github.com/{full_name}.git"
+
+        if not (repo_dir / ".git").exists():
+            await run_git(
+                ["clone", "--branch", default_branch, remote_url, str(repo_dir)],
+                token=token,
+            )
+        else:
+            await run_git(["fetch", "origin"], cwd=repo_dir, token=token)
+
+        await run_git(["checkout", "-B", branch_name], cwd=repo_dir)
+
+        await run_git(["config", "user.name", self._author_name], cwd=repo_dir)
+        await run_git(["config", "user.email", self._author_email], cwd=repo_dir)
+        await _ensure_circulex_excluded(repo_dir)
+        return repo_dir
+
+    async def changed_files(self, repo_dir: Path) -> list[str]:
+        """Return modified/untracked files (excluding `.circulex/`)."""
+        output = await run_git(["status", "--porcelain"], cwd=repo_dir)
+        return [
+            path
+            for line in output.splitlines()
+            if len(line) > 3 and not (path := line[3:].strip()).startswith(".circulex/")
+        ]
+
+    async def diff_stat(self, repo_dir: Path) -> str:
+        """Return `git diff --stat` against HEAD."""
+        return await run_git(["diff", "--stat", "HEAD"], cwd=repo_dir)
+
+    async def commit_and_push(
+        self,
+        repo_dir: Path,
+        *,
+        branch_name: str,
+        message: str,
+        token: str,
+    ) -> bool:
+        """Stage changes (respecting `.git/info/exclude`), commit if dirty, and push."""
+        await _ensure_circulex_excluded(repo_dir)
+        await run_git(["add", "-A"], cwd=repo_dir)
+        staged = await run_git(["diff", "--cached", "--name-only"], cwd=repo_dir)
+        if not staged.strip():
+            return False
+
+        await run_git(["commit", "-m", message], cwd=repo_dir)
+        await run_git(
+            ["push", "-u", "origin", f"HEAD:refs/heads/{branch_name}"],
+            cwd=repo_dir,
+            token=token,
+        )
+        return True
