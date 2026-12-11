@@ -1,5 +1,8 @@
+import shutil
 import sys
 from pathlib import Path
+
+import pytest
 
 from runtime.infra.git_ops import GitOpsClient, run_git
 from runtime.pipeline.toolchain import detect_toolchain_commands
@@ -18,6 +21,58 @@ def test_detect_toolchain_and_check_commands(tmp_path: Path) -> None:
         ["uv", "sync"],
     ]
     assert detect_default_check_commands(tmp_path) == [["uv", "run", "pytest"]]
+
+
+def test_detect_toolchain_installs_node_via_mise_when_npm_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+
+    assert detect_toolchain_commands(tmp_path) == [
+        ["mise", "use", "--global", "node@lts"],
+        ["npm", "ci"],
+    ]
+
+
+def test_detect_toolchain_and_checks_for_java_and_pnpm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+
+    maven_dir = tmp_path / "maven-svc"
+    maven_dir.mkdir()
+    (maven_dir / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    (maven_dir / "mvnw").write_text("#!/bin/sh\n", encoding="utf-8")
+    assert detect_toolchain_commands(maven_dir) == [
+        ["mise", "use", "--global", "java@temurin-21"],
+        ["./mvnw", "dependency:go-offline"],
+    ]
+    assert detect_default_check_commands(maven_dir) == [["./mvnw", "test"]]
+
+    gradle_dir = tmp_path / "gradle-svc"
+    gradle_dir.mkdir()
+    (gradle_dir / "build.gradle.kts").write_text("// kts\n", encoding="utf-8")
+    assert detect_toolchain_commands(gradle_dir) == [
+        ["mise", "use", "--global", "java@temurin-21"],
+        ["mise", "use", "--global", "gradle@latest"],
+        ["gradle", "testClasses"],
+    ]
+    assert detect_default_check_commands(gradle_dir) == [["gradle", "test"]]
+
+    pnpm_dir = tmp_path / "pnpm-web"
+    pnpm_dir.mkdir()
+    (pnpm_dir / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (pnpm_dir / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\n", encoding="utf-8"
+    )
+    assert detect_toolchain_commands(pnpm_dir) == [
+        ["mise", "use", "--global", "node@lts"],
+        ["corepack", "enable"],
+        ["pnpm", "install", "--frozen-lockfile"],
+    ]
+    assert detect_default_check_commands(pnpm_dir) == [["pnpm", "test"]]
 
 
 async def test_verify_repository_runs_commands_deterministically(

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -6,6 +7,22 @@ from runtime.infra.git_ops import GitOpsClient
 from runtime.schemas.reports import CommandCheckResult, VerificationResult
 
 _MAX_OUTPUT_CHARS = 12_000
+
+
+def _subprocess_env() -> dict[str, str]:
+    """Ensure `mise` shims and `~/.local/bin` are on `PATH` for toolchain/verifier subprocesses."""
+    env = dict(os.environ)
+    extra_dirs = [
+        str(Path.home() / ".local" / "share" / "mise" / "shims"),
+        str(Path.home() / ".local" / "bin"),
+    ]
+    current_path = env.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p]
+    for d in reversed(extra_dirs):
+        if d not in parts:
+            parts.insert(0, d)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
 
 
 def _truncate_output(text: str) -> str:
@@ -25,6 +42,7 @@ async def run_command_checked(
     proc = await asyncio.create_subprocess_exec(
         *command,
         cwd=str(cwd),
+        env=_subprocess_env(),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -56,10 +74,20 @@ def detect_default_check_commands(repo_dir: Path) -> list[list[str]]:
     commands: list[list[str]] = []
     if (repo_dir / "pyproject.toml").exists() or (repo_dir / "tests").is_dir():
         commands.append(["uv", "run", "pytest"])
-    if (repo_dir / "package.json").exists():
+    if (repo_dir / "pnpm-lock.yaml").exists():
+        commands.append(["pnpm", "test"])
+    elif (repo_dir / "yarn.lock").exists():
+        commands.append(["yarn", "test"])
+    elif (repo_dir / "package.json").exists():
         commands.append(["npm", "test"])
     if (repo_dir / "go.mod").exists():
         commands.append(["go", "test", "./..."])
+    if (repo_dir / "pom.xml").exists():
+        commands.append(["./mvnw" if (repo_dir / "mvnw").exists() else "mvn", "test"])
+    if (repo_dir / "build.gradle").exists() or (repo_dir / "build.gradle.kts").exists():
+        commands.append(
+            ["./gradlew" if (repo_dir / "gradlew").exists() else "gradle", "test"]
+        )
     return commands
 
 
