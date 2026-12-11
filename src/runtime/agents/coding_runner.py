@@ -103,9 +103,8 @@ class CodingRunner:
             for k, v in os.environ.items()
             if not any(k.startswith(prefix) for prefix in _STRIPPED_ENV_PREFIXES)
         }
-        api_key = settings.resolve_ai_gateway_api_key()
+        gateway_url, api_key = settings.resolve_ai_gateway_config()
         model_id = settings.resolve_model_id(ModelTier.CODING)
-        gateway_url = settings.AI_GATEWAY_URL.strip().rstrip("/")
         env.update(
             {
                 "GOOSE_PROVIDER": "openai",

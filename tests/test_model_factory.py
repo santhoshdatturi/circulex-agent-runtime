@@ -1,5 +1,3 @@
-from unittest.mock import MagicMock
-
 import pytest
 from strands.models.openai import OpenAIModel
 
@@ -28,17 +26,13 @@ def _make_settings(**overrides: str) -> Settings:
     )
 
 
-def test_resolve_ai_gateway_api_key_prefers_env_then_ssm() -> None:
-    cfg = _make_settings(AI_GATEWAY_API_KEY="env-key")
-    assert cfg.resolve_ai_gateway_api_key() == "env-key"
-
-    ssm_cfg = _make_settings(AI_GATEWAY_API_KEY="")
-    fake_ssm = MagicMock()
-    fake_ssm.get_parameter.return_value = {"Parameter": {"Value": "ssm-key"}}
-    assert ssm_cfg.resolve_ai_gateway_api_key(ssm_client=fake_ssm) == "ssm-key"
-    fake_ssm.get_parameter.assert_called_once_with(
-        Name="/circulex/sandbox/ai-gateway-api-key", WithDecryption=True
-    )
+def test_build_model_requires_non_empty_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_cfg = _make_settings(AI_GATEWAY_API_KEY="   ")
+    monkeypatch.setattr(model_factory, "settings", empty_cfg)
+    with pytest.raises(RuntimeError, match="AI_GATEWAY_API_KEY is not set"):
+        build_model(ModelTier.EXTRACTION)
 
 
 def test_build_model_returns_deterministic_openai_model(

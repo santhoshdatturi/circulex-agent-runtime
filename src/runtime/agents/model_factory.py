@@ -16,11 +16,7 @@ def build_model(
     Uses native `GeminiModel` for Google AI Studio so multi-turn tool `thought_signature`
     metadata is preserved, and `OpenAIModel` for all OpenAI-compatible gateways.
     """
-    gateway_url = settings.AI_GATEWAY_URL.strip().rstrip("/")
-    if not gateway_url:
-        raise RuntimeError("Required AI_GATEWAY_URL is not set.")
-
-    api_key = settings.resolve_ai_gateway_api_key()
+    gateway_url, api_key = settings.resolve_ai_gateway_config()
     model_id = settings.resolve_model_id(tier)
 
     if urlparse(gateway_url).hostname == "generativelanguage.googleapis.com":
