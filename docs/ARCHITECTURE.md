@@ -181,10 +181,10 @@ Temporal Activity (polled on queue: sandbox-{circular_id})
 1. The outer runtime writes a global implementation spec (`/opt/circulex/workspace/.circulex/task.md`) containing regulatory clause references, obligation mappings, target files across all cloned repositories, and required check commands.
 2. `CodingRunner` invokes Goose headlessly inside `strands-agents/box` rooted at the global workspace (`/opt/circulex/workspace`) so Goose can inspect cross-repo relationships and edit across repositories:
    ```bash
-   box run --policy /opt/circulex/circulex-agent-runtime/policies/dogwood.cedar -- \
-     goose run --no-session -i .circulex/task.md
+   box run --no-banner /opt/circulex/circulex-agent-runtime/policies/profile.toml -- \
+     run --no-session --with-builtin developer -i .circulex/task.md
    ```
-3. `box` constrains Goose to `/opt/circulex/workspace/**`, blocks unauthorized network egress (GitHub, S3, AWS IMDS), and receives only AI Gateway credentials (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GOOSE_MODEL`) while outer `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` variables are stripped.
+3. `box` constrains Goose to `/opt/circulex/workspace/**`, blocks unauthorized network egress (GitHub, S3, AWS IMDS), and forwards only AI Gateway credentials (`OPENAI_HOST`, `OPENAI_BASE_PATH`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GOOSE_MODEL`) while outer `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` variables are stripped.
 
 ### Option B: A2A / ACP Wrapper Around Goose / Kilo
 Wrap the `box run ... goose run` execution in a thin Python A2A server (`CodingAgent`) so the Supervisor interacts with Goose/Kilo over the same A2A task/artifact protocol as the non-coding agents—useful if streaming progress updates or multi-turn PR review refinement is needed.
@@ -202,7 +202,7 @@ To keep infrastructure provisioning cleanly separated from agent execution, `str
 | **EC2 Lifecycle (`run`/`stop`/`start`/`terminate`)** | **Yes** — Temporal Control-Plane Worker (`app/workflows/`) manages the EC2 instance lifecycle. | **No** |
 | **Dogwood Policies (`.cedar`)** | **No** | **Yes** — Defines default-deny filesystem, process, and network rules (`policies/dogwood.cedar`) so Goose/Kilo has **zero** GitHub/S3/SSM access and can only edit `/opt/circulex/workspace/**`. |
 | **`box` Credential Isolation** | **No** (Backend mints 1-hr repo-scoped GitHub tokens & decrypts MCP headers on demand; EC2 IAM Role only reads `circulars/*`, writes `reports/*`, and reads SSM `/circulex/sandbox/*`). | **Yes** — `CodingRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` before invoking `box`, passing only AI Gateway env vars to Goose while keeping GitHub/MCP/S3 credentials strictly in the outer Python runtime. |
-| **Invoking `box run ...`** | **No** | **Yes** — `CodingRunner` invokes `box run --policy ... -- goose run ...` against the global `/opt/circulex/workspace`. |
+| **Invoking `box run ...`** | **No** | **Yes** — `CodingRunner` invokes `box run --no-banner .../policies/profile.toml -- run ...` against the global `/opt/circulex/workspace`. |
 
 ---
 

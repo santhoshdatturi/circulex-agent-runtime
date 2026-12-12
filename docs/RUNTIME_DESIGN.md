@@ -45,7 +45,9 @@ Each EC2 instance boots from the Ubuntu 24.04 LTS Golden AMI (`circulex-backend/
 └── opt/circulex/
     ├── sandbox.env                      # Injected at boot by UserData (no LLM/MCP/GitHub secrets)
     ├── circulex-agent-runtime/          # Runtime repo checkout + `.venv/`
-    │   ├── policies/dogwood.cedar
+    │   ├── policies/
+    │   │   ├── profile.toml
+    │   │   └── dogwood.cedar
     │   └── src/runtime/...
     ├── circulars/                       # Downloaded source circulars (outside Git workspace)
     │   └── <circular_id>/
@@ -84,7 +86,8 @@ Each EC2 instance boots from the Ubuntu 24.04 LTS Golden AMI (`circulex-backend/
 circulex-agent-runtime/
 ├── pyproject.toml                  # Script: `circulex-agent-runtime = "runtime.main:main"`
 ├── policies/
-│   └── dogwood.cedar               # strands-agents/box default-deny Cedar policy for Goose/Kilo
+│   ├── profile.toml                # strands-agents/box profile configuring Goose, packs, and deny paths
+│   └── dogwood.cedar               # strands-agents/box default-deny Dogwood policy for Goose/Kilo
 ├── docs/
 │   ├── ARCHITECTURE.md             # Backend <-> Runtime contract
 │   └── RUNTIME_DESIGN.md           # This document
@@ -175,7 +178,7 @@ If the worker or EC2 crashes mid-activity and Temporal retries `run_compliance_p
 3. **Global Workspace Preparation:** Clones all target repos into `/opt/circulex/workspace/<repo_name>` on branch `circulex/{circular_id}` and runs `prepare_repo_toolchain`.
 4. **Global Coding & Deterministic Verification Loop (`CodingRunner` + `verifier.py`):**
    - Writes `/opt/circulex/workspace/.circulex/task.md` covering all target repos together.
-   - Runs `box run --policy policies/dogwood.cedar -- goose run --no-session -i .circulex/task.md` with `cwd=/opt/circulex/workspace` so Goose sees cross-repo relationships.
+   - Runs `box run --no-banner policies/profile.toml -- run --no-session --with-builtin developer -i .circulex/task.md` with `cwd=/opt/circulex/workspace` so Goose sees cross-repo relationships.
    - Runs `verify_repository` per repo; if any modified repo fails checks, updates `.circulex/task.md` with the deterministic failure output and retries up to `MAX_CODING_ATTEMPTS` (default `3`).
 5. **Selective PR Creation & S3 Report:** Commits, pushes, and opens PRs **only** for repositories with actual `changed_files`, then uploads `BankComplianceReport` to `s3://{bucket}/reports/{team_id}/{circular_id}/compliance_report.json`.
 
@@ -211,7 +214,7 @@ If the worker or EC2 crashes mid-activity and Temporal retries `run_compliance_p
 1. **Cedar Policy (`policies/dogwood.cedar`):**
    - **Filesystem:** Read/write allowed **only** inside `/opt/circulex/workspace/*` (plus `/home/ubuntu/.cache/*`, `/home/ubuntu/.local/*`, `/tmp/*`). `forbid` rules explicitly block `/opt/circulex/sandbox.env*`, `/opt/circulex/state/*`, `/opt/circulex/circulars/*`, `/home/ubuntu/.ssh/*`, and `/home/ubuntu/.aws/*`.
    - **Network:** `forbid` rules block outbound connections to AWS IMDS (`169.254.169.254`), `*github.com`, and `*amazonaws.com`.
-   - **Secrets:** `CodingRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` from the subprocess environment and passes only `GOOSE_PROVIDER=openai`, `GOOSE_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`.
+   - **Secrets:** `CodingRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` from the subprocess environment and passes only `GOOSE_PROVIDER=openai`, `GOOSE_MODEL`, `GOOSE_MODE=auto`, `GOOSE_DISABLE_KEYRING=1`, `GOOSE_PATH_ROOT=/tmp/circulex-goose`, `OPENAI_HOST`, `OPENAI_BASE_PATH`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`.
 2. **Target Repo Toolchains (`pipeline/toolchain.py`):**
    - Before invoking Goose, `toolchain.py` inspects the cloned repository (`.mise.toml`, `.tool-versions`, `pyproject.toml`, `package.json`, `go.mod`, etc.) and runs `mise install` + dependency installation (`uv sync`, `npm ci`, etc.) so Goose and `verifier.py` have the exact compilers, runtimes, and test frameworks required by that bank repository.
 

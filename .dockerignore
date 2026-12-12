@@ -1,0 +1,9 @@
+.git
+.venv
+.local_sandbox
+.temp
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+.env

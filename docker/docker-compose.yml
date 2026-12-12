@@ -1,0 +1,27 @@
+services:
+  sandbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: circulex-agent-runtime-sandbox:local
+    privileged: true
+    working_dir: /opt/circulex/circulex-agent-runtime
+    environment:
+      CIRCULEX_ROOT_DIR: /opt/circulex
+      UV_PROJECT_ENVIRONMENT: /opt/circulex/.venv
+    volumes:
+      - ..:/opt/circulex/circulex-agent-runtime
+      - sandbox_workspace:/opt/circulex/workspace
+      - sandbox_state:/opt/circulex/state
+      - sandbox_reports:/opt/circulex/reports
+      - sandbox_circulars:/opt/circulex/circulars
+      - sandbox_box:/home/ubuntu/.strands/box
+    stdin_open: true
+    tty: true
+
+volumes:
+  sandbox_workspace:
+  sandbox_state:
+  sandbox_reports:
+  sandbox_circulars:
+  sandbox_box:

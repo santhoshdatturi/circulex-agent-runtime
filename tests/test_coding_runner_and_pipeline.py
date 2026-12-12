@@ -1,9 +1,15 @@
+import re
+import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from runtime.agents.coding_runner import CodingRunner, render_global_task_markdown
+from runtime.agents.coding_runner import (
+    CodingRunner,
+    _resolve_goose_openai_endpoint,
+    render_global_task_markdown,
+)
 from runtime.config import settings
 from runtime.pipeline import compliance_pipeline as cp_module
 from runtime.schemas.compliance import (
@@ -48,8 +54,20 @@ def test_coding_runner_strips_outer_secrets_and_renders_global_task(
     assert "AWS_SECRET_ACCESS_KEY" not in env
     assert "SANDBOX_API_JWT" not in env
     assert env["OPENAI_BASE_URL"] == "https://gateway.circulex.test/v1"
+    assert env["OPENAI_HOST"] == "https://gateway.circulex.test"
+    assert env["OPENAI_BASE_PATH"] == "v1/chat/completions"
     assert env["OPENAI_API_KEY"] == "gw-secret"
     assert env["GOOSE_MODEL"] == "anthropic/claude-sonnet-4"
+    assert env["GOOSE_MODE"] == "auto"
+    assert env["GOOSE_DISABLE_KEYRING"] == "1"
+    assert env["GOOSE_PATH_ROOT"] == "/tmp/circulex-goose"
+    assert _resolve_goose_openai_endpoint("https://proxy.example.com") == (
+        "https://proxy.example.com",
+        "v1/chat/completions",
+    )
+    assert _resolve_goose_openai_endpoint(
+        "https://proxy.example.com/v1/chat/completions"
+    ) == ("https://proxy.example.com", "v1/chat/completions")
 
     spec = ImplementationSpec(
         circular_id="circ-123",
@@ -199,3 +217,99 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     assert (settings.state_dir / "01_parsed_circular.json").exists()
     assert (settings.state_dir / "02_implementation_spec.json").exists()
     upload_mock.assert_awaited_once()
+
+
+def test_box_profile_and_dogwood_policy_follow_strands_box_constraints() -> None:
+    policies_dir = Path(__file__).resolve().parents[1] / "policies"
+    profile_data = tomllib.loads((policies_dir / "profile.toml").read_text("utf-8"))
+
+    assert profile_data["policies"] == ["dogwood.cedar"]
+    deny_entries = profile_data["filesystem"]["deny"]
+    assert deny_entries
+    assert all(
+        isinstance(entry, dict) and entry.get("optional") is True
+        for entry in deny_entries
+    )
+
+    agent_fs = profile_data["agent"]["filesystem"]
+    assert all(entry.get("optional") is True for entry in agent_fs["read"])
+    assert all(entry.get("optional") is True for entry in agent_fs["write"])
+    assert all(entry.get("optional") is True for entry in agent_fs["exec"])
+    write_paths = {entry["path"] for entry in agent_fs["write"]}
+    assert not any(".local/bin" in p or p.endswith("/.local") for p in write_paths)
+
+    agent_env = profile_data["agent"]["env"]
+    assert "HOME" not in agent_env
+    for var in (
+        "PATH",
+        "GOOSE_PROVIDER",
+        "GOOSE_MODEL",
+        "GOOSE_MODE",
+        "GOOSE_DISABLE_KEYRING",
+        "GOOSE_PATH_ROOT",
+        "OPENAI_BASE_URL",
+        "OPENAI_HOST",
+        "OPENAI_BASE_PATH",
+        "OPENAI_API_KEY",
+    ):
+        assert agent_env[var] == {"from": f"env:{var}"}
+
+    # Every Dogwood rule that inspects `context.input.*` must constrain `action`
+    # to one action or actions sharing a single family prefix before `:`.
+    policy_text = (policies_dir / "dogwood.cedar").read_text("utf-8")
+    rules = [
+        chunk.strip()
+        for chunk in re.split(r"(?=@id\()", policy_text)
+        if chunk.strip().startswith("@id(")
+    ]
+    assert len(rules) >= 8
+    for rule in rules:
+        if "context.input." not in rule:
+            continue
+        header = rule.split("when", maxsplit=1)[0]
+        actions = re.findall(r'Box::Action::"([^"]+)"', header)
+        assert actions, (
+            f"Rule reads context.input.* without constraining action: {rule}"
+        )
+        families = {act.split(":", maxsplit=1)[0] for act in actions}
+        assert len(families) == 1, (
+            f"Rule mixes action families {families} while reading context.input.*: {rule}"
+        )
+
+
+async def test_coding_runner_builds_box_run_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"ok", b""
+
+    async def _fake_exec(*cmd: str, **kwargs: object) -> _FakeProc:
+        captured["cmd"] = list(cmd)
+        captured["cwd"] = kwargs.get("cwd")
+        return _FakeProc()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_exec)
+    runner = CodingRunner()
+    result = await runner.run("# Task")
+
+    assert result.passed is True
+    assert captured["cmd"] == [
+        "box",
+        "run",
+        "--no-banner",
+        str(runner._resolve_profile_path()),
+        "--",
+        "run",
+        "--no-session",
+        "--with-builtin",
+        "developer",
+        "-i",
+        ".circulex/task.md",
+    ]
+    assert captured["cwd"] == str(settings.workspace_dir)

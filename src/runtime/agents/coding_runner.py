@@ -1,14 +1,34 @@
 import asyncio
 import os
+import shutil
+import stat
 from pathlib import Path
+from urllib.parse import urlparse
 
 from runtime.config import ModelTier, settings
+from runtime.pipeline.verifier import _subprocess_env
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ImplementationSpec
 from runtime.schemas.reports import CommandCheckResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
 _STRIPPED_ENV_PREFIXES = ("AWS_", "GITHUB_", "SANDBOX_API_JWT", "TEMPORAL_")
+
+
+def _resolve_goose_openai_endpoint(gateway_url: str) -> tuple[str, str]:
+    """Split an OpenAI-compatible gateway URL into Goose `OPENAI_HOST` and `OPENAI_BASE_PATH`."""
+    parsed = urlparse(gateway_url)
+    host = (
+        f"{parsed.scheme}://{parsed.netloc}"
+        if parsed.scheme and parsed.netloc
+        else gateway_url
+    )
+    base_path = parsed.path.strip("/")
+    if not base_path:
+        return host, "v1/chat/completions"
+    if base_path == "chat/completions" or base_path.endswith("/chat/completions"):
+        return host, base_path
+    return host, f"{base_path}/chat/completions"
 
 
 def _repo_dir_name(full_name: str) -> str:
@@ -98,19 +118,26 @@ class CodingRunner:
         )
 
     def _build_sandbox_env(self) -> dict[str, str]:
-        env = {
+        stripped = {
             k: v
             for k, v in os.environ.items()
             if not any(k.startswith(prefix) for prefix in _STRIPPED_ENV_PREFIXES)
         }
+        env = _subprocess_env(stripped)
         gateway_url, api_key = settings.resolve_ai_gateway_config()
+        openai_host, openai_base_path = _resolve_goose_openai_endpoint(gateway_url)
         model_id = settings.resolve_model_id(ModelTier.CODING)
         env.update(
             {
                 "GOOSE_PROVIDER": "openai",
                 "GOOSE_MODEL": model_id,
+                "GOOSE_MODE": "auto",
+                "GOOSE_DISABLE_KEYRING": "1",
+                "GOOSE_PATH_ROOT": "/tmp/circulex-goose",
                 "OPENAI_API_KEY": api_key,
                 "OPENAI_BASE_URL": gateway_url,
+                "OPENAI_HOST": openai_host,
+                "OPENAI_BASE_PATH": openai_base_path,
             }
         )
         return env
@@ -125,6 +152,35 @@ class CodingRunner:
         await asyncio.to_thread(_write)
         return task_file
 
+    def _resolve_profile_path(self) -> Path:
+        """
+        Return a `box`-compatible `profile.toml` path owned by the current user
+        with no group/world write bits (needed for Docker bind mounts on Windows).
+        """
+        profile_path = self._profile_path
+        if not hasattr(os, "geteuid"):
+            return profile_path
+
+        uid = os.geteuid()
+        policy_dir = profile_path.parent
+        files = [p for p in policy_dir.iterdir() if p.is_file()]
+        needs_staging = any(
+            (st := f.stat()).st_uid != uid
+            or bool(st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+            for f in files
+        )
+        if not needs_staging:
+            return profile_path
+
+        staged_dir = Path.home() / ".config" / "circulex-box-policies"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(staged_dir, 0o700)
+        for src in files:
+            dst = staged_dir / src.name
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o600)
+        return staged_dir / profile_path.name
+
     async def run(
         self,
         task_markdown: str,
@@ -134,14 +190,17 @@ class CodingRunner:
         """Write `/opt/circulex/workspace/.circulex/task.md` and run Goose inside `box`."""
         task_file = await self.write_task_file(task_markdown)
         rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
+        profile_path = await asyncio.to_thread(self._resolve_profile_path)
         cmd = [
             "box",
             "run",
-            str(self._profile_path),
             "--no-banner",
+            str(profile_path),
             "--",
             "run",
             "--no-session",
+            "--with-builtin",
+            "developer",
             "-i",
             rel_task,
         ]

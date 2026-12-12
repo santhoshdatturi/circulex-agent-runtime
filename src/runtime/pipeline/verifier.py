@@ -9,9 +9,9 @@ from runtime.schemas.reports import CommandCheckResult, VerificationResult
 _MAX_OUTPUT_CHARS = 12_000
 
 
-def _subprocess_env() -> dict[str, str]:
+def _subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Ensure `mise` shims and `~/.local/bin` are on `PATH` for toolchain/verifier subprocesses."""
-    env = dict(os.environ)
+    env = dict(os.environ if base_env is None else base_env)
     extra_dirs = [
         str(Path.home() / ".local" / "share" / "mise" / "shims"),
         str(Path.home() / ".local" / "bin"),
@@ -36,13 +36,14 @@ async def run_command_checked(
     *,
     cwd: Path,
     timeout_seconds: float = 600.0,
+    env: dict[str, str] | None = None,
 ) -> CommandCheckResult:
     """Execute a command deterministically inside `cwd` and capture exit code/output."""
     started = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *command,
         cwd=str(cwd),
-        env=_subprocess_env(),
+        env=_subprocess_env(env),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

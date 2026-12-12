@@ -316,9 +316,18 @@ class _LocalCodingRunner(CodingRunner):
         if self._mode == "goose":
             rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
             return await run_command_checked(
-                ["goose", "run", "--no-session", "-i", rel_task],
+                [
+                    "goose",
+                    "run",
+                    "--no-session",
+                    "--with-builtin",
+                    "developer",
+                    "-i",
+                    rel_task,
+                ],
                 cwd=settings.workspace_dir,
                 timeout_seconds=timeout_seconds,
+                env=self._build_sandbox_env(),
             )
 
         if self._mode == "mock":
@@ -492,6 +501,23 @@ def _remove_readonly(func: object, path: str, _exc: BaseException) -> None:
         func(path)
 
 
+def _reset_sandbox_root(root: Path) -> None:
+    """Remove only sandbox state/workspace artifacts under `root` (never unrelated dirs)."""
+    for name in ("circulars", "state", "reports", "workspace", "sample_circular.md"):
+        target = root / name
+        if target.is_dir() and not target.is_symlink():
+            if os.path.ismount(target):
+                for child in target.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, onexc=_remove_readonly)
+                    else:
+                        child.unlink()
+            else:
+                shutil.rmtree(target, onexc=_remove_readonly)
+        elif target.exists() or target.is_symlink():
+            target.unlink()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="uv run python scripts/local_run.py",
@@ -567,7 +593,7 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(args.root_dir).resolve()
     if args.reset and root.exists():
-        shutil.rmtree(root, onexc=_remove_readonly)
+        _reset_sandbox_root(root)
     asyncio.run(
         _run_local(
             root=root,
