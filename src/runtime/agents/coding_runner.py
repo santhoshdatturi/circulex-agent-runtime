@@ -92,9 +92,9 @@ class CodingRunner:
     (`/opt/circulex/workspace`) so it can see all target repositories together.
     """
 
-    def __init__(self, *, policy_path: Path | None = None) -> None:
-        self._policy_path = policy_path or (
-            Path(__file__).resolve().parents[3] / "policies" / "dogwood.cedar"
+    def __init__(self, *, profile_path: Path | None = None) -> None:
+        self._profile_path = profile_path or (
+            Path(__file__).resolve().parents[3] / "policies" / "profile.toml"
         )
 
     def _build_sandbox_env(self) -> dict[str, str]:
@@ -131,16 +131,15 @@ class CodingRunner:
         *,
         timeout_seconds: float = 1800.0,
     ) -> CommandCheckResult:
-        """Write `/opt/circulex/workspace/.circulex/task.md` and run `box run ... -- goose run`."""
+        """Write `/opt/circulex/workspace/.circulex/task.md` and run Goose inside `box`."""
         task_file = await self.write_task_file(task_markdown)
         rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
         cmd = [
             "box",
             "run",
-            "--policy",
-            str(self._policy_path),
+            str(self._profile_path),
+            "--no-banner",
             "--",
-            "goose",
             "run",
             "--no-session",
             "-i",

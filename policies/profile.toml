@@ -1,0 +1,29 @@
+packs = ["@box/base", "@box/git", "@box/uv", "@box/npm", "@box/node", "@box/rg"]
+policies = ["dogwood.cedar"]
+
+[profile]
+name = "circulex-goose"
+
+[project]
+access = "write"
+
+[banner]
+enabled = false
+
+[filesystem]
+deny = [
+    "/opt/circulex/sandbox.env",
+    "/opt/circulex/state",
+    "/opt/circulex/circulars",
+    "/home/ubuntu/.ssh",
+    "/home/ubuntu/.aws",
+]
+
+[agent]
+command = ["/home/ubuntu/.local/bin/goose"]
+
+[agent.env]
+GOOSE_PROVIDER = { from = "env:GOOSE_PROVIDER" }
+GOOSE_MODEL = { from = "env:GOOSE_MODEL" }
+OPENAI_BASE_URL = { from = "env:OPENAI_BASE_URL" }
+OPENAI_API_KEY = { from = "env:OPENAI_API_KEY" }
