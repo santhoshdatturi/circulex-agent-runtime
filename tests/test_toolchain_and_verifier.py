@@ -6,7 +6,11 @@ import pytest
 
 from runtime.infra.git_ops import GitOpsClient, run_git
 from runtime.pipeline.toolchain import detect_toolchain_commands
-from runtime.pipeline.verifier import detect_default_check_commands, verify_repository
+from runtime.pipeline.verifier import (
+    detect_default_check_commands,
+    run_command_checked,
+    verify_repository,
+)
 
 
 def test_detect_toolchain_and_check_commands(tmp_path: Path) -> None:
@@ -108,3 +112,26 @@ async def test_verify_repository_runs_commands_deterministically(
     )
     assert failed_res.passed is False
     assert failed_res.checks[0].exit_code == 2
+
+
+async def test_run_command_checked_splits_unsplit_cmd_and_handles_missing_binary(
+    tmp_path: Path,
+) -> None:
+    split_res = await run_command_checked(
+        [f"{Path(sys.executable).as_posix()} -c \"print('split-ok')\""],
+        cwd=tmp_path,
+    )
+    assert split_res.passed is True
+    assert "split-ok" in split_res.stdout
+
+    missing_res = await run_command_checked(
+        ["definitely-missing-circulex-binary-xyz", "--version"],
+        cwd=tmp_path,
+    )
+    assert missing_res.passed is False
+    assert missing_res.exit_code == 127
+    assert "Failed to execute" in missing_res.stderr
+
+    empty_res = await run_command_checked([], cwd=tmp_path)
+    assert empty_res.passed is False
+    assert empty_res.exit_code == 127

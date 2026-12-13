@@ -1,4 +1,27 @@
-from pydantic import BaseModel, Field
+import shlex
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def normalize_command_argv(command: Sequence[str] | str) -> list[str]:
+    """
+    Normalize a command into argv tokens, splitting single-string commands like
+    `["npm run lint"]` unless the token is an existing path with spaces.
+    """
+    if isinstance(command, str):
+        stripped = command.strip()
+        return shlex.split(stripped, posix=True) if stripped else []
+
+    tokens = [str(part) for part in command if str(part).strip()]
+    if (
+        len(tokens) == 1
+        and any(ch.isspace() for ch in tokens[0])
+        and not Path(tokens[0]).exists()
+    ):
+        return shlex.split(tokens[0], posix=True)
+    return tokens
 
 
 class RegulatoryClause(BaseModel):
@@ -42,6 +65,21 @@ class RepoTaskSpec(BaseModel):
     implementation_steps: list[str] = Field(default_factory=list)
     check_commands: list[list[str]] = Field(default_factory=list)
     clause_references: list[str] = Field(default_factory=list)
+
+    @field_validator("check_commands", mode="before")
+    @classmethod
+    def _normalize_check_commands(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        normalized: list[list[str]] = []
+        for item in value:
+            if isinstance(item, (str, list, tuple)):
+                tokens = normalize_command_argv(item)
+                if tokens:
+                    normalized.append(tokens)
+            else:
+                normalized.append(item)
+        return normalized
 
 
 class ImplementationSpec(BaseModel):

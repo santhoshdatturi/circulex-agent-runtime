@@ -1,11 +1,14 @@
 import asyncio
+import logging
 import os
 import time
 from pathlib import Path
 
 from runtime.infra.git_ops import GitOpsClient
+from runtime.schemas.compliance import normalize_command_argv
 from runtime.schemas.reports import CommandCheckResult, VerificationResult
 
+logger = logging.getLogger(__name__)
 _MAX_OUTPUT_CHARS = 12_000
 
 
@@ -39,14 +42,34 @@ async def run_command_checked(
     env: dict[str, str] | None = None,
 ) -> CommandCheckResult:
     """Execute a command deterministically inside `cwd` and capture exit code/output."""
+    normalized = normalize_command_argv(command)
+    if not normalized:
+        return CommandCheckResult(
+            command=[],
+            exit_code=127,
+            stdout="",
+            stderr="Empty command provided.",
+        )
+
     started = time.monotonic()
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=str(cwd),
-        env=_subprocess_env(env),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *normalized,
+            cwd=str(cwd),
+            env=_subprocess_env(env),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        logger.warning("Failed to start command %r in %s: %s", normalized, cwd, exc)
+        return CommandCheckResult(
+            command=normalized,
+            exit_code=127,
+            stdout="",
+            stderr=f"Failed to execute `{' '.join(normalized)}`: {exc}",
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(), timeout=timeout_seconds
@@ -59,10 +82,12 @@ async def run_command_checked(
         await proc.wait()
         exit_code = 124
         stdout = ""
-        stderr = f"Command timed out after {timeout_seconds:.0f}s: {' '.join(command)}"
+        stderr = (
+            f"Command timed out after {timeout_seconds:.0f}s: {' '.join(normalized)}"
+        )
 
     return CommandCheckResult(
-        command=command,
+        command=normalized,
         exit_code=exit_code,
         stdout=stdout,
         stderr=stderr,

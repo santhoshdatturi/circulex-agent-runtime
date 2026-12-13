@@ -6,6 +6,7 @@ from runtime.config import Settings, settings
 from runtime.schemas import (
     ApplyPrFeedbackInput,
     PullRequestResult,
+    RepoTaskSpec,
     RunCompliancePipelineInput,
     TargetRepositorySpec,
 )
@@ -57,3 +58,18 @@ def test_temporal_contracts_match_backend_fields() -> None:
     assert pipeline_in.repositories[0].full_name == "bank-org/core-rules"
     assert pr_out.pr_number == 17
     assert feedback_in.pr_number == 17
+
+
+def test_repo_task_spec_normalizes_unsplit_check_commands() -> None:
+    spec = RepoTaskSpec.model_validate(
+        {
+            "repository_full_name": "bank-org/web",
+            "summary": "Update rules",
+            "check_commands": [["npm run lint"], "uv run pytest", ["npm", "test"]],
+        }
+    )
+    assert spec.check_commands == [
+        ["npm", "run", "lint"],
+        ["uv", "run", "pytest"],
+        ["npm", "test"],
+    ]
