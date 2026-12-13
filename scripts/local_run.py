@@ -35,7 +35,7 @@ from runtime.infra.git_ops import GitOpsClient, _ensure_circulex_excluded, run_g
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.pipeline import compliance_pipeline as cp_module
 from runtime.pipeline.verifier import run_command_checked, verify_repository
-from runtime.schemas.reports import CommandCheckResult
+from runtime.schemas.reports import BankComplianceReport, CommandCheckResult
 from runtime.schemas.temporal import (
     RunCompliancePipelineInput,
     SandboxMcpServer,
@@ -387,7 +387,8 @@ class _LocalCodingRunner(CodingRunner):
             tools=[list_workspace_files, read_workspace_file, write_workspace_file],
             system_prompt=(
                 "You are a compliance coding agent working inside the global workspace. "
-                "Inspect the repositories, implement every step in the task, and update tests."
+                "Inspect the repositories, apply the required compliance parameter/rule changes, "
+                "and update existing tests only if tests already exist (do not invent new test suites or add code comments)."
             ),
             callback_handler=None,
         )
@@ -402,6 +403,7 @@ async def _run_local(
     root: Path,
     circular_path: Path | None,
     repo_paths: list[Path] | None,
+    no_repos: bool,
     coding_mode: str,
     mcp_url: str | None,
     circular_id: str,
@@ -411,11 +413,19 @@ async def _run_local(
     settings.CIRCULEX_ROOT_DIR = root
     settings.CIRCULAR_ID = circular_id
 
-    if circular_path is not None and repo_paths is not None:
-        resolved_circular = circular_path
-        resolved_repos = repo_paths
+    need_scaffold_circular = circular_path is None
+    need_scaffold_repos = not no_repos and repo_paths is None
+    if need_scaffold_circular or need_scaffold_repos:
+        scaffolded_circular, scaffolded_repos = await _scaffold_sample_inputs(root)
     else:
-        resolved_circular, resolved_repos = await _scaffold_sample_inputs(root)
+        scaffolded_circular, scaffolded_repos = root / "sample_circular.md", []
+
+    resolved_circular = (
+        circular_path if circular_path is not None else scaffolded_circular
+    )
+    resolved_repos: list[Path] = (
+        [] if no_repos else (repo_paths if repo_paths is not None else scaffolded_repos)
+    )
 
     source_repos = {f"local-bank/{p.name}": p for p in resolved_repos}
     repo_specs = [
@@ -440,6 +450,26 @@ async def _run_local(
 
     async def _local_upload(local_path: Path, **kwargs: object) -> str:
         print(f"[LOCAL REPORT] Saved bank-facing report to: {local_path}")
+
+        def _summarize() -> str | None:
+            if not local_path.is_file():
+                return None
+            try:
+                report = BankComplianceReport.model_validate_json(
+                    local_path.read_text(encoding="utf-8")
+                )
+            except ValueError:
+                return None
+            return (
+                "[LOCAL REPORT] "
+                f"scope={report.change_scope} "
+                f"proposals={len(report.parameter_proposals)} "
+                f"code_changes={len(report.parameter_changes)}"
+            )
+
+        summary_line = await asyncio.to_thread(_summarize)
+        if summary_line:
+            print(summary_line)
         return f"local://{kwargs.get('circular_id')}/{local_path.name}"
 
     async def _noop_toolchain(_repo_dir: Path) -> list[CommandCheckResult]:
@@ -448,11 +478,31 @@ async def _run_local(
     async def _local_verify(
         repo_dir: Path, *, repo_full_name: str, git_ops: GitOpsClient, **_kw: object
     ) -> object:
+        has_manifest = any(
+            (repo_dir / marker).exists()
+            for marker in (
+                ".mise.toml",
+                "pyproject.toml",
+                "uv.lock",
+                "package.json",
+                "go.mod",
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+            )
+        )
+        fallback_cmds = (
+            None
+            if has_manifest
+            or not (repo_dir / "tests").is_dir()
+            or not any((repo_dir / "tests").glob("*.py"))
+            else [[sys.executable, "-m", "pytest"]]
+        )
         return await verify_repository(
             repo_dir,
             repo_full_name=repo_full_name,
             git_ops=git_ops,
-            commands=[[sys.executable, "-m", "pytest"]],
+            commands=fallback_cmds,
         )
 
     async with _local_mcp_server() as mock_mcp:
@@ -559,6 +609,11 @@ def main() -> None:
         help="Path to a local Git repository (repeatable; default: auto-scaffold 2 sample repos).",
     )
     parser.add_argument(
+        "--no-repos",
+        action="store_true",
+        help="Run without target repositories (useful for testing DB/Maker-Checker-only parameter proposals).",
+    )
+    parser.add_argument(
         "--coding-mode",
         choices=("strands", "mock", "goose", "box"),
         default="strands",
@@ -599,6 +654,7 @@ def main() -> None:
             root=root,
             circular_path=Path(args.circular).resolve() if args.circular else None,
             repo_paths=[Path(r).resolve() for r in args.repo] if args.repo else None,
+            no_repos=args.no_repos,
             coding_mode=args.coding_mode,
             mcp_url=args.mcp_url,
             circular_id=args.circular_id,

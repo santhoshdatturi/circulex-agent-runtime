@@ -1,13 +1,17 @@
 from runtime.schemas.compliance import (
     ImplementationSpec,
     ObligationMapping,
+    ParameterProposal,
     ParsedCircular,
+    PolicyMappingSpec,
     RegulatoryClause,
     RepoTaskSpec,
 )
 from runtime.schemas.reports import (
     BankComplianceReport,
+    ChangePresentationSummary,
     CommandCheckResult,
+    ObservedParameterChange,
     VerificationResult,
 )
 from runtime.schemas.temporal import (
@@ -24,10 +28,14 @@ from runtime.schemas.temporal import (
 __all__ = [
     "ApplyPrFeedbackInput",
     "BankComplianceReport",
+    "ChangePresentationSummary",
     "CommandCheckResult",
     "ImplementationSpec",
     "ObligationMapping",
+    "ObservedParameterChange",
+    "ParameterProposal",
     "ParsedCircular",
+    "PolicyMappingSpec",
     "PullRequestResult",
     "RegulatoryClause",
     "RepoTaskSpec",

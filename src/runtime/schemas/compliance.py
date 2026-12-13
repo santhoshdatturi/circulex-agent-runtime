@@ -45,6 +45,22 @@ class ParsedCircular(BaseModel):
     clauses: list[RegulatoryClause] = Field(default_factory=list)
 
 
+class ParameterProposal(BaseModel):
+    """
+    Optional structured Bank MCP / Maker-Checker parameter delta extracted
+    from regulatory obligations (without guessing repository or code scope).
+    """
+
+    proposal_id: str = ""
+    policy_id: str
+    service_or_table: str = ""
+    parameter_key: str
+    current_value: str
+    proposed_value: str
+    unit: str = ""
+    rationale: str = ""
+
+
 class ObligationMapping(BaseModel):
     """Maps a regulatory clause to bank policies/parameters discovered via MCP."""
 
@@ -53,11 +69,22 @@ class ObligationMapping(BaseModel):
     mcp_source: str | None = None
     current_rule_summary: str
     required_change: str
-    target_repositories: list[str] = Field(default_factory=list)
+    parameter_proposal: ParameterProposal | None = None
+
+
+class PolicyMappingSpec(BaseModel):
+    """
+    Pure regulatory obligation-to-policy mapping and impact analysis produced by
+    `PolicyMapperAgent` (decoupled from repository files, tests, and check commands).
+    """
+
+    circular_id: str
+    mappings: list[ObligationMapping] = Field(default_factory=list)
+    impact_analysis: str = ""
 
 
 class RepoTaskSpec(BaseModel):
-    """Concrete implementation specification for a single target bank repository."""
+    """Optional legacy per-repository implementation breakdown."""
 
     repository_full_name: str
     summary: str
@@ -82,13 +109,10 @@ class RepoTaskSpec(BaseModel):
         return normalized
 
 
-class ImplementationSpec(BaseModel):
-    """Complete obligation-to-code mapping and per-repository task specifications."""
+class ImplementationSpec(PolicyMappingSpec):
+    """Complete obligation mapping, impact analysis, and optional legacy repo tasks."""
 
-    circular_id: str
-    mappings: list[ObligationMapping] = Field(default_factory=list)
     repo_tasks: list[RepoTaskSpec] = Field(default_factory=list)
-    impact_analysis: str = ""
 
     def commands_for(self, repository_full_name: str) -> list[list[str]] | None:
         """Return configured check commands for `repository_full_name`, or None."""

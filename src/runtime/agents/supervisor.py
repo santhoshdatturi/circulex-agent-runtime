@@ -71,7 +71,6 @@ class SupervisorAgent:
                 return "Error: call interpret_circular before map_obligations."
             spec = await self._policy_mapper.run(
                 parsed=parsed,
-                repositories=repositories,
                 mcp_servers=mcp_servers,
             )
             spec_holder["spec"] = spec

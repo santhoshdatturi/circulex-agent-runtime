@@ -4,18 +4,19 @@ from strands.models.model import Model
 from runtime.agents.model_factory import build_model
 from runtime.infra.mcp_client import mcp_tools_session
 from runtime.prompts.registry import PromptRegistry
-from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
-from runtime.schemas.temporal import (
-    SandboxMcpServer,
-    TargetRepositorySpec,
-    format_repositories,
+from runtime.schemas.compliance import (
+    ImplementationSpec,
+    ParsedCircular,
+    PolicyMappingSpec,
 )
+from runtime.schemas.temporal import SandboxMcpServer
 
 
 class PolicyMapperAgent:
     """
     Maps `ParsedCircular` clauses to bank policies/parameters via outer MCP tools
-    and produces an `ImplementationSpec`.
+    and produces obligation mappings and impact analysis (completely decoupled from
+    repositories, code files, tests, comments, and verification commands).
     """
 
     def __init__(
@@ -31,22 +32,18 @@ class PolicyMapperAgent:
         self,
         *,
         parsed: ParsedCircular,
-        repositories: list[TargetRepositorySpec],
         mcp_servers: list[SandboxMcpServer],
     ) -> ImplementationSpec:
         template = self._registry.load("policy_mapper")
-        system_prompt = template.render(
-            circular_id=parsed.circular_id,
-            repositories=format_repositories(repositories),
-        )
+        system_prompt = template.render(circular_id=parsed.circular_id)
         model = (
             self._model
             if self._model is not None
             else build_model(template.model_tier, temperature=template.temperature)
         )
         prompt_input = (
-            "Map these extracted regulatory clauses to bank policies and target "
-            f"repositories:\n\n{parsed.model_dump_json(indent=2)}"
+            "Map these extracted regulatory clauses to bank policies and write the "
+            f"impact analysis:\n\n{parsed.model_dump_json(indent=2)}"
         )
 
         with mcp_tools_session(mcp_servers) as mcp_tools:
@@ -54,11 +51,22 @@ class PolicyMapperAgent:
                 model=model,
                 tools=mcp_tools,
                 system_prompt=system_prompt,
-                structured_output_model=ImplementationSpec,
+                structured_output_model=PolicyMappingSpec,
                 callback_handler=None,
             )
             result = await agent.invoke_async(prompt_input)
 
-        if not isinstance(result.structured_output, ImplementationSpec):
-            raise RuntimeError("PolicyMapperAgent did not return ImplementationSpec.")
-        return result.structured_output
+        output = result.structured_output
+        if isinstance(output, ImplementationSpec):
+            return ImplementationSpec(
+                circular_id=output.circular_id,
+                mappings=output.mappings,
+                impact_analysis=output.impact_analysis,
+            )
+        if not isinstance(output, PolicyMappingSpec):
+            raise RuntimeError("PolicyMapperAgent did not return PolicyMappingSpec.")
+        return ImplementationSpec(
+            circular_id=output.circular_id,
+            mappings=output.mappings,
+            impact_analysis=output.impact_analysis,
+        )

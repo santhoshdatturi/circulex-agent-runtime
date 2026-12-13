@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from runtime.config import ModelTier, settings
 from runtime.pipeline.verifier import _subprocess_env
 from runtime.prompts.registry import PromptRegistry
-from runtime.schemas.compliance import ImplementationSpec
+from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
 from runtime.schemas.reports import CommandCheckResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
@@ -88,48 +88,89 @@ def _format_bullets(items: list[str], empty_label: str = "(none)") -> str:
 def render_global_task_markdown(
     spec: ImplementationSpec,
     *,
+    parsed: ParsedCircular | None = None,
+    detected_commands: dict[str, list[list[str]]] | None = None,
     previous_failures: dict[str, str] | None = None,
     registry: PromptRegistry | None = None,
 ) -> str:
     """
     Render `/opt/circulex/workspace/.circulex/task.md` covering all target repositories
-    together so Goose can inspect cross-repo relationships and edit across them.
+    together so Goose inspects each cloned repository directly using mapped policy deltas.
     """
     template = (registry or PromptRegistry()).load("coding_task")
     failures = previous_failures or {}
+    commands_map = detected_commands or {}
 
-    repo_names = ", ".join(t.repository_full_name for t in spec.repo_tasks) or "(none)"
-    summaries = [f"**{t.repository_full_name}**: {t.summary}" for t in spec.repo_tasks]
-    clauses = sorted(
-        {c for t in spec.repo_tasks for c in t.clause_references}
-        | {m.clause_id for m in spec.mappings}
-    )
-    target_files = [
-        f"`{_repo_dir_name(t.repository_full_name)}/{f}`"
-        for t in spec.repo_tasks
-        for f in t.target_files
-    ]
-    steps = [
-        f"[{_repo_dir_name(t.repository_full_name)}] {step}"
-        for t in spec.repo_tasks
-        for step in t.implementation_steps
-    ]
-    checks = [
-        f"[{_repo_dir_name(t.repository_full_name)}] `{' '.join(cmd)}`"
-        for t in spec.repo_tasks
-        for cmd in t.check_commands
-    ]
+    repo_order: list[str] = []
+    for candidate in [
+        *commands_map.keys(),
+        *(t.repository_full_name for t in spec.repo_tasks),
+    ]:
+        if candidate and candidate not in repo_order:
+            repo_order.append(candidate)
+    repo_names = ", ".join(repo_order) or "(all workspace repositories)"
+
+    if parsed is not None and parsed.clauses:
+        clause_lines = [
+            f"- **{c.clause_id}** ({c.obligation_type}"
+            + (f", effective {c.effective_date}" if c.effective_date else "")
+            + f"): {c.title} — {c.summary}"
+            for c in parsed.clauses
+        ]
+        clauses_text = "\n".join(clause_lines)
+    else:
+        clause_ids = sorted(
+            {m.clause_id for m in spec.mappings}
+            | {c for t in spec.repo_tasks for c in t.clause_references}
+        )
+        clauses_text = _format_bullets(clause_ids)
+
+    mapping_lines: list[str] = []
+    for m in spec.mappings:
+        line = (
+            f"- **[{m.clause_id}] `{m.bank_policy_ref}`**"
+            + (f" [source: `{m.mcp_source}`]" if m.mcp_source else "")
+            + f": Current: {m.current_rule_summary} -> Required: {m.required_change}"
+        )
+        if m.parameter_proposal is not None:
+            p = m.parameter_proposal
+            unit = f" {p.unit}" if p.unit else ""
+            line += (
+                f"\n  - Parameter delta: "
+                f"`{p.parameter_key}` ({p.service_or_table or p.policy_id}): "
+                f"`{p.current_value}{unit}` -> `{p.proposed_value}{unit}`"
+            )
+        mapping_lines.append(line)
+
+    checks: list[str] = []
+    for repo_name, cmds in commands_map.items():
+        if cmds:
+            for cmd in cmds:
+                checks.append(f"[{_repo_dir_name(repo_name)}] `{' '.join(cmd)}`")
+        else:
+            checks.append(
+                f"[{_repo_dir_name(repo_name)}] (none detected; repository checks skipped)"
+            )
+    if not checks:
+        checks = [
+            f"[{_repo_dir_name(t.repository_full_name)}] `{' '.join(cmd)}`"
+            for t in spec.repo_tasks
+            for cmd in t.check_commands
+        ]
+
     failure_lines = [
         f"### {repo}\n{msg}" for repo, msg in sorted(failures.items()) if msg
     ]
+    summary_parts = [spec.impact_analysis] if spec.impact_analysis else []
+    for task in spec.repo_tasks:
+        summary_parts.append(f"**{task.repository_full_name}**: {task.summary}")
 
     return template.render(
         circular_id=spec.circular_id,
         repository_full_name=repo_names,
-        summary="\n".join(summaries) or spec.impact_analysis or "(see steps)",
-        clause_references=_format_bullets(clauses),
-        target_files=_format_bullets(target_files),
-        implementation_steps=_format_bullets(steps),
+        summary="\n\n".join(summary_parts) or "(see mapped obligations below)",
+        clause_references=clauses_text,
+        obligation_mappings="\n".join(mapping_lines) or "(none)",
         check_commands=_format_bullets(checks),
         previous_failures="\n\n".join(failure_lines) or "(none)",
     )

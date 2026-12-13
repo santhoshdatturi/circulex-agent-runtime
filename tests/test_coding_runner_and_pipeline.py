@@ -12,15 +12,22 @@ from runtime.agents.coding_runner import (
     render_global_task_markdown,
 )
 from runtime.config import settings
+from runtime.infra.git_ops import GitOpsClient, run_git
 from runtime.pipeline import compliance_pipeline as cp_module
 from runtime.schemas.compliance import (
     ImplementationSpec,
     ObligationMapping,
+    ParameterProposal,
     ParsedCircular,
     RegulatoryClause,
-    RepoTaskSpec,
 )
-from runtime.schemas.reports import CommandCheckResult, VerificationResult
+from runtime.schemas.reports import (
+    BankComplianceReport,
+    ChangePresentationSummary,
+    CommandCheckResult,
+    ObservedParameterChange,
+    VerificationResult,
+)
 from runtime.schemas.temporal import RunCompliancePipelineInput, TargetRepositorySpec
 
 
@@ -70,31 +77,49 @@ def test_coding_runner_strips_outer_secrets_and_renders_global_task(
         "https://proxy.example.com/v1/chat/completions"
     ) == ("https://proxy.example.com", "v1/chat/completions")
 
-    spec = ImplementationSpec(
+    parsed = ParsedCircular(
         circular_id="circ-123",
-        repo_tasks=[
-            RepoTaskSpec(
-                repository_full_name="bank-org/core-rules",
-                summary="Update limit",
-                target_files=["rules.py"],
-                implementation_steps=["Change constant"],
-                check_commands=[["uv", "run", "pytest"]],
-                clause_references=["3.1"],
-            ),
-            RepoTaskSpec(
-                repository_full_name="bank-org/reporting-svc",
-                summary="Update schema",
-                target_files=["schema.py"],
-                implementation_steps=["Add field"],
-                check_commands=[["uv", "run", "pytest"]],
-                clause_references=["3.1"],
-            ),
+        title="Threshold Update",
+        summary="Update threshold.",
+        clauses=[
+            RegulatoryClause(
+                clause_id="3.1",
+                title="Limit",
+                summary="Report above 50,000.",
+                obligation_type="threshold",
+            )
         ],
     )
-    task_md = render_global_task_markdown(spec)
+    spec = ImplementationSpec(
+        circular_id="circ-123",
+        mappings=[
+            ObligationMapping(
+                clause_id="3.1",
+                bank_policy_ref="TXN_LIMIT",
+                mcp_source="core__get_rule",
+                current_rule_summary="100,000",
+                required_change="50,000",
+            )
+        ],
+        impact_analysis="Requires updating cash reporting limit to 50,000.",
+    )
+    task_md = render_global_task_markdown(
+        spec,
+        parsed=parsed,
+        detected_commands={
+            "bank-org/core-rules": [["uv", "run", "pytest"]],
+            "bank-org/reporting-svc": [],
+        },
+    )
     assert "bank-org/core-rules, bank-org/reporting-svc" in task_md
-    assert "core-rules/rules.py" in task_md
-    assert "reporting-svc/schema.py" in task_md
+    assert "TXN_LIMIT" in task_md
+    assert "Current: 100,000 -> Required: 50,000" in task_md
+    assert "[core-rules] `uv run pytest`" in task_md
+    assert "[reporting-svc] (none detected; repository checks skipped)" in task_md
+    assert (
+        "do NOT invent new test files/suites or add explanatory code comments"
+        in task_md
+    )
 
 
 async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
@@ -133,17 +158,9 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
             ObligationMapping(
                 clause_id="3.1",
                 bank_policy_ref="TXN_LIMIT",
+                mcp_source="core__get_rule",
                 current_rule_summary="100k",
                 required_change="50k",
-                target_repositories=["bank-org/core-rules"],
-            )
-        ],
-        repo_tasks=[
-            RepoTaskSpec(
-                repository_full_name="bank-org/core-rules",
-                summary="Update TXN_LIMIT",
-                check_commands=[["pytest"]],
-                clause_references=["3.1"],
             )
         ],
         impact_analysis="Low risk",
@@ -168,6 +185,23 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     interp.run = AsyncMock(return_value=parsed)
     mapper = MagicMock()
     mapper.run = AsyncMock(return_value=spec)
+    presenter = MagicMock()
+    presenter.run = AsyncMock(
+        return_value=ChangePresentationSummary(
+            overview="Lowered TXN_LIMIT from 100k to 50k.",
+            parameter_changes=[
+                ObservedParameterChange(
+                    repository="bank-org/core-rules",
+                    file_path="rules.py",
+                    parameter_or_rule="TXN_LIMIT",
+                    previous_value="100_000",
+                    new_value="50_000",
+                    clause_id="3.1",
+                    explanation="Aligned threshold with Clause 3.1.",
+                )
+            ],
+        )
+    )
 
     runner = MagicMock()
     runner.run = AsyncMock(
@@ -181,13 +215,17 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
             return VerificationResult(
                 repo_full_name=repo_full_name,
                 passed=True,
+                status="passed",
                 checks=[CommandCheckResult(command=["pytest"], exit_code=0)],
                 changed_files=["rules.py"],
+                diff_stat=" rules.py | 2 +-",
             )
         return VerificationResult(
             repo_full_name=repo_full_name,
             passed=True,
-            checks=[CommandCheckResult(command=["pytest"], exit_code=0)],
+            status="skipped",
+            skipped_reason="No automated scripts found.",
+            checks=[],
             changed_files=[],
         )
 
@@ -210,6 +248,7 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
         interpreter=interp,
         policy_mapper=mapper,
         coding_runner=runner,
+        change_presenter=presenter,
     )
 
     assert len(results) == 1
@@ -218,6 +257,21 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     assert (settings.state_dir / "01_parsed_circular.json").exists()
     assert (settings.state_dir / "02_implementation_spec.json").exists()
     upload_mock.assert_awaited_once()
+    presenter.run.assert_awaited_once()
+
+    pr_body = pr_client.ensure_pull_request.call_args.kwargs["body"]
+    assert "### Changed Values & Parameters" in pr_body
+    assert "TXN_LIMIT" in pr_body
+    assert "100_000" in pr_body
+    assert "50_000" in pr_body
+
+    report = BankComplianceReport.model_validate_json(
+        (settings.reports_dir / "compliance_report.json").read_text("utf-8")
+    )
+    assert report.obligation_mappings[0]["current_rule_summary"] == "100k"
+    assert report.obligation_mappings[0]["required_change"] == "50k"
+    assert report.parameter_changes[0].new_value == "50_000"
+    assert "Lowered TXN_LIMIT" in report.change_overview
 
 
 def test_box_profile_and_dogwood_policy_follow_strands_box_constraints() -> None:
@@ -351,3 +405,215 @@ def test_coding_runner_configures_google_provider_for_gemini_gateway(
     env = CodingRunner()._build_sandbox_env()
     assert env["GOOSE_PROVIDER"] == "google"
     assert env["GOOGLE_API_KEY"] == "gw-secret"
+
+
+async def test_compliance_pipeline_handles_scriptless_repo_and_presenter_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    circular_file = tmp_path / "circulars" / "circ-123" / "rbi.txt"
+    circular_file.parent.mkdir(parents=True)
+    circular_file.write_text("# Clause 2.1\nLimit 90 days", encoding="utf-8")
+
+    repo_dir = tmp_path / "workspace" / "todoer"
+    repo_dir.mkdir(parents=True)
+    await run_git(["init", "-b", "main"], cwd=repo_dir)
+    await run_git(["config", "user.name", "Test"], cwd=repo_dir)
+    await run_git(["config", "user.email", "test@example.com"], cwd=repo_dir)
+    (repo_dir / "package.json").write_text(
+        '{"name":"todoer","scripts":{"dev":"vite"}}\n', encoding="utf-8"
+    )
+    (repo_dir / "config.js").write_text(
+        "export const RETENTION_DAYS = 180;\n", encoding="utf-8"
+    )
+    await run_git(["add", "-A"], cwd=repo_dir)
+    await run_git(["commit", "-m", "init"], cwd=repo_dir)
+
+    monkeypatch.setattr(
+        cp_module, "download_circular", AsyncMock(return_value=circular_file)
+    )
+    monkeypatch.setattr(
+        cp_module,
+        "upload_report_file",
+        AsyncMock(return_value="reports/team-1/circ-123/compliance_report.json"),
+    )
+    monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
+
+    parsed = ParsedCircular(
+        circular_id="circ-123",
+        title="Retention Update",
+        summary="Reduce retention to 90 days.",
+        clauses=[
+            RegulatoryClause(
+                clause_id="2.1",
+                title="Retention",
+                summary="90 days max.",
+                obligation_type="limit",
+            )
+        ],
+    )
+    spec = ImplementationSpec(
+        circular_id="circ-123",
+        mappings=[
+            ObligationMapping(
+                clause_id="2.1",
+                bank_policy_ref="RETENTION_DAYS",
+                current_rule_summary="180",
+                required_change="90",
+            )
+        ],
+        impact_analysis="Shortens todo retention window.",
+    )
+
+    backend = MagicMock()
+    backend.get_mcp_servers = AsyncMock(return_value=[])
+    backend.get_token_for_repository = AsyncMock(return_value="ghs_tok")
+
+    git_ops = GitOpsClient(workspace_dir=tmp_path / "workspace")
+    monkeypatch.setattr(git_ops, "clone_or_checkout", AsyncMock(return_value=repo_dir))
+    monkeypatch.setattr(git_ops, "commit_and_push", AsyncMock(return_value=True))
+
+    pr_client = MagicMock()
+    pr_client.ensure_pull_request = AsyncMock(
+        return_value=(12, "https://github.com/santhoshdatturi/todoer/pull/12")
+    )
+
+    interp = MagicMock()
+    interp.run = AsyncMock(return_value=parsed)
+    mapper = MagicMock()
+    mapper.run = AsyncMock(return_value=spec)
+
+    async def _fake_goose_run(_task_md: str) -> CommandCheckResult:
+        (repo_dir / "config.js").write_text(
+            "export const RETENTION_DAYS = 90;\n", encoding="utf-8"
+        )
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    runner = MagicMock()
+    runner.run = AsyncMock(side_effect=_fake_goose_run)
+
+    failing_presenter = MagicMock()
+    failing_presenter.run = AsyncMock(side_effect=RuntimeError("gateway down"))
+
+    results = await cp_module.run_compliance_pipeline_impl(
+        RunCompliancePipelineInput(
+            circular_id="circ-123",
+            s3_object_key="circulars/team-1/rbi.txt",
+            repositories=[
+                TargetRepositorySpec("r1", 1, "santhoshdatturi/todoer", "main", 99)
+            ],
+        ),
+        backend=backend,
+        git_ops=git_ops,
+        pr_client=pr_client,
+        interpreter=interp,
+        policy_mapper=mapper,
+        coding_runner=runner,
+        change_presenter=failing_presenter,
+    )
+
+    assert len(results) == 1
+    assert results[0].pr_number == 12
+    assert runner.run.await_count == 1
+    pr_body = pr_client.ensure_pull_request.call_args.kwargs["body"]
+    assert "**SKIPPED**" in pr_body
+    assert "RETENTION_DAYS" in pr_body
+    assert "`180`" in pr_body
+    assert "`90`" in pr_body
+
+
+async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    circular_file = tmp_path / "circulars" / "circ-123" / "rbi.txt"
+    circular_file.parent.mkdir(parents=True)
+    circular_file.write_text("# Clause 4.1\nCool-off cap 25,000 INR", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cp_module, "download_circular", AsyncMock(return_value=circular_file)
+    )
+    upload_mock = AsyncMock(
+        return_value="reports/team-1/circ-123/compliance_report.json"
+    )
+    monkeypatch.setattr(cp_module, "upload_report_file", upload_mock)
+
+    parsed = ParsedCircular(
+        circular_id="circ-123",
+        title="UPI Cool-Off Cap",
+        summary="Reduce cool-off cap to 25,000 INR.",
+        clauses=[
+            RegulatoryClause(
+                clause_id="4.1",
+                title="Cool-Off Cap",
+                summary="25,000 INR max.",
+                obligation_type="threshold",
+            )
+        ],
+    )
+    spec = ImplementationSpec(
+        circular_id="circ-123",
+        mappings=[
+            ObligationMapping(
+                clause_id="4.1",
+                bank_policy_ref="UPI-301",
+                mcp_source="payments__get_policy_detail",
+                current_rule_summary="50,000 INR",
+                required_change="25,000 INR",
+                parameter_proposal=ParameterProposal(
+                    policy_id="UPI-301",
+                    service_or_table="beneficiary_transfer_limits.max_amount_inr",
+                    parameter_key="UPI_NEW_PAYEE_CAP_INR",
+                    current_value="50000",
+                    proposed_value="25000",
+                    unit="INR",
+                    rationale="RBI Clause 4.1 lowers cool-off transaction cap.",
+                ),
+            ),
+            ObligationMapping(
+                clause_id="4.2",
+                bank_policy_ref="UPI-GOVERNANCE",
+                current_rule_summary="Annual policy review",
+                required_change="Log board acknowledgement.",
+            ),
+        ],
+        impact_analysis="Requires Maker-Checker DB threshold update only.",
+    )
+
+    backend = MagicMock()
+    backend.get_mcp_servers = AsyncMock(return_value=[])
+    pr_client = MagicMock()
+    pr_client.ensure_pull_request = AsyncMock()
+    interp = MagicMock()
+    interp.run = AsyncMock(return_value=parsed)
+    mapper = MagicMock()
+    mapper.run = AsyncMock(return_value=spec)
+    runner = MagicMock()
+    runner.run = AsyncMock()
+
+    results = await cp_module.run_compliance_pipeline_impl(
+        RunCompliancePipelineInput(
+            circular_id="circ-123",
+            s3_object_key="circulars/team-1/rbi.txt",
+            repositories=[],
+        ),
+        backend=backend,
+        pr_client=pr_client,
+        interpreter=interp,
+        policy_mapper=mapper,
+        coding_runner=runner,
+    )
+
+    assert results == []
+    runner.run.assert_not_awaited()
+    pr_client.ensure_pull_request.assert_not_awaited()
+    upload_mock.assert_awaited_once()
+
+    report = BankComplianceReport.model_validate_json(
+        (settings.reports_dir / "compliance_report.json").read_text("utf-8")
+    )
+    assert len(report.parameter_proposals) == 1
+    assert report.change_scope == "maker_checker_db"
+    assert report.parameter_proposals[0]["parameter_key"] == "UPI_NEW_PAYEE_CAP_INR"
+    assert report.parameter_proposals[0]["proposed_value"] == "25000"
+    assert report.obligation_mappings[1]["parameter_proposal"] is None

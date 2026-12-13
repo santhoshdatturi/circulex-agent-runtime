@@ -137,6 +137,29 @@ class GitOpsClient:
         """Return `git diff --stat` against HEAD."""
         return await run_git(["diff", "--stat", "HEAD"], cwd=repo_dir)
 
+    async def diff_patch(self, repo_dir: Path, *, max_chars: int = 24_000) -> str:
+        """Return `git diff` hunks plus previews of untracked repo files (excluding `.circulex/`)."""
+        patch = await run_git(["diff", "--unified=3", "HEAD"], cwd=repo_dir)
+        untracked_out = await run_git(
+            ["ls-files", "--others", "--exclude-standard"], cwd=repo_dir
+        )
+        parts: list[str] = [patch] if patch.strip() else []
+        for raw_rel in untracked_out.splitlines():
+            rel_path = raw_rel.strip()
+            if not rel_path or rel_path.startswith(".circulex/"):
+                continue
+            file_path = repo_dir / rel_path
+            if file_path.is_file():
+                content = await asyncio.to_thread(
+                    file_path.read_text, encoding="utf-8", errors="replace"
+                )
+                parts.append(f"+++ new file: {rel_path}\n{content[:4_000]}")
+
+        combined = "\n\n".join(parts).strip()
+        if len(combined) > max_chars:
+            return f"{combined[:max_chars]}\n...[diff truncated]..."
+        return combined
+
     async def commit_and_push(
         self,
         repo_dir: Path,

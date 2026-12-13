@@ -120,13 +120,15 @@ circulex-agent-runtime/
 │   │   ├── model_factory.py        # Deterministically builds `OpenAIModel` (`strands-agents[openai]`) from Settings
 │   │   ├── supervisor.py           # Optional Strands Supervisor Agent ("Agents as Tools")
 │   │   ├── interpreter.py          # Parses circular Markdown chunks -> merged `ParsedCircular`
-│   │   ├── policy_mapper.py        # Queries Bank MCP tools -> `ImplementationSpec`
+│   │   ├── policy_mapper.py        # Queries Bank MCP tools -> `PolicyMappingSpec` (mappings + impact analysis only)
+│   │   ├── change_presenter.py     # Inspects `ObligationMapping` + `git diff` -> team-facing `ChangePresentationSummary`
 │   │   └── coding_runner.py        # Writes global `.circulex/task.md` & runs `box run ... -- goose run` at workspace root
 │   └── pipeline/
 │       ├── checkpoints.py          # Atomic JSON checkpoint read/write under `/opt/circulex/state/{circular_id}/`
 │       ├── document_loader.py      # PDF (`pymupdf4llm`) & DOCX (`python-docx`) -> structure-preserving Markdown + chunking
 │       ├── toolchain.py            # Runs `mise install` / `uv sync` / `npm ci` / `go mod download`
-│       ├── verifier.py             # Deterministic test & historical backtest runner
+│       ├── check_detector.py       # Detects runnable checks strictly for `mise`-supported toolchains
+│   │   ├── verifier.py             # Executes detected check commands & collects git diffs
 │       ├── compliance_pipeline.py  # Orchestrates initial circular -> global workspace coding -> per-repo PR flow
 │       └── feedback_pipeline.py    # Orchestrates PR review feedback -> new commit flow
 ├── evals/                          # Offline AI Evals (CI / local dev; never run on production EC2)
@@ -174,13 +176,13 @@ If the worker or EC2 crashes mid-activity and Temporal retries `run_compliance_p
 ### 5.1 Deterministic Outer Pipeline (Active Default)
 `compliance_pipeline.py` (`run_compliance_pipeline_impl`) orchestrates the stages deterministically so checkpointing, retries, and PR creation remain predictable:
 1. **Document Load & Extraction (`document_loader.py` + `CircularInterpreterAgent`):** Converts PDF (`pymupdf4llm`) or DOCX (`python-docx`) into structure-preserving Markdown, chunks along headings if over `60_000` chars, and merges extracted `RegulatoryClause`s by `clause_id`.
-2. **MCP Obligation Mapping (`PolicyMapperAgent`):** Connects via `infra/mcp_client.py` to all active team MCP servers and produces `ImplementationSpec` (`ObligationMapping` + `RepoTaskSpec`s).
+2. **MCP Obligation Mapping (`PolicyMapperAgent`):** Connects via `infra/mcp_client.py` to all active team MCP servers and produces `PolicyMappingSpec` (`ObligationMapping` + `impact_analysis`) stored as `02_implementation_spec.json` (decoupled from repo files, tests, comments, and check commands).
 3. **Global Workspace Preparation:** Clones all target repos into `/opt/circulex/workspace/<repo_name>` on branch `circulex/{circular_id}` and runs `prepare_repo_toolchain`.
-4. **Global Coding & Deterministic Verification Loop (`CodingRunner` + `verifier.py`):**
-   - Writes `/opt/circulex/workspace/.circulex/task.md` covering all target repos together.
-   - Runs `box run --no-banner policies/profile.toml -- run --no-session --with-builtin developer -i .circulex/task.md` with `cwd=/opt/circulex/workspace` so Goose sees cross-repo relationships.
-   - Runs `verify_repository` per repo; if any modified repo fails checks, updates `.circulex/task.md` with the deterministic failure output and retries up to `MAX_CODING_ATTEMPTS` (default `3`).
-5. **Selective PR Creation & S3 Report:** Commits, pushes, and opens PRs **only** for repositories with actual `changed_files`, then uploads `BankComplianceReport` to `s3://{bucket}/reports/{team_id}/{circular_id}/compliance_report.json`.
+4. **Global Coding & Repo-Driven Verification Loop (`CodingRunner` + `verifier.py`):**
+   - Writes `/opt/circulex/workspace/.circulex/task.md` with regulatory clauses, MCP before/after mappings, and repo-detected check commands (from disk, not LLM guesses).
+   - Runs `box run --no-banner policies/profile.toml -- run --no-session --with-builtin developer -i .circulex/task.md` with `cwd=/opt/circulex/workspace` so Goose inspects repos directly without inventing test suites or comments.
+   - Runs `verify_repository` per repo (inspecting `package.json["scripts"]`, `pyproject.toml`, etc.; cleanly skipping when a repo defines zero runnable check scripts). If any executed check fails, feeds deterministic failure output back and retries up to `MAX_CODING_ATTEMPTS` (default `3`).
+5. **Change Presentation, Selective PR Creation & S3 Report (`ChangePresenterAgent`):** Inspects MCP obligation mappings and observed `git diff` patches to render Before/After parameter tables in PR descriptions and uploads full `BankComplianceReport` (`obligation_mappings`, `parameter_changes`, `change_overview`, `verification_results`, `impact_analysis`) to `s3://{bucket}/reports/{team_id}/{circular_id}/compliance_report.json`.
 
 ### 5.2 `SupervisorAgent` ("Agents as Tools" & Optional A2A)
 `agents/supervisor.py` implements a Strands `SupervisorAgent` wrapping `interpret_circular`, `map_obligations`, `run_coding_agent`, and `verify_repository` as Strands `@tool` functions for cases where dynamic LLM-driven re-planning is desired, and can also be exposed over `strands.multiagent.a2a.A2AServer` on loopback if needed later.

@@ -1,15 +1,21 @@
 import asyncio
+import inspect
 import logging
 import os
 import time
 from pathlib import Path
 
 from runtime.infra.git_ops import GitOpsClient
+from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.schemas.compliance import normalize_command_argv
 from runtime.schemas.reports import CommandCheckResult, VerificationResult
 
 logger = logging.getLogger(__name__)
 _MAX_OUTPUT_CHARS = 12_000
+_SKIPPED_VERIFICATION_REASON = (
+    "No automated test, typecheck, lint, or build checks found in repository; "
+    "verification skipped."
+)
 
 
 def _subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -95,28 +101,6 @@ async def run_command_checked(
     )
 
 
-def detect_default_check_commands(repo_dir: Path) -> list[list[str]]:
-    """Infer standard test commands for a repository when none are explicitly configured."""
-    commands: list[list[str]] = []
-    if (repo_dir / "pyproject.toml").exists() or (repo_dir / "tests").is_dir():
-        commands.append(["uv", "run", "pytest"])
-    if (repo_dir / "pnpm-lock.yaml").exists():
-        commands.append(["pnpm", "test"])
-    elif (repo_dir / "yarn.lock").exists():
-        commands.append(["yarn", "test"])
-    elif (repo_dir / "package.json").exists():
-        commands.append(["npm", "test"])
-    if (repo_dir / "go.mod").exists():
-        commands.append(["go", "test", "./..."])
-    if (repo_dir / "pom.xml").exists():
-        commands.append(["./mvnw" if (repo_dir / "mvnw").exists() else "mvn", "test"])
-    if (repo_dir / "build.gradle").exists() or (repo_dir / "build.gradle.kts").exists():
-        commands.append(
-            ["./gradlew" if (repo_dir / "gradlew").exists() else "gradle", "test"]
-        )
-    return commands
-
-
 async def verify_repository(
     repo_dir: Path,
     *,
@@ -126,7 +110,9 @@ async def verify_repository(
     timeout_seconds: float = 600.0,
 ) -> VerificationResult:
     """
-    Deterministically execute repo test/backtest commands and collect git diff summary.
+    Deterministically execute repo verification commands and collect git diff details.
+    When a repository defines zero runnable check scripts, verification is marked skipped
+    and treated as non-blocking (`passed=True`, `status="skipped"`).
     """
     check_commands = (
         commands if commands is not None else detect_default_check_commands(repo_dir)
@@ -140,12 +126,34 @@ async def verify_repository(
 
     changed = await git_ops.changed_files(repo_dir)
     diff_stat = await git_ops.diff_stat(repo_dir)
-    passed = bool(results) and all(r.passed for r in results)
+    diff_patch = ""
+    diff_patch_fn = getattr(git_ops, "diff_patch", None)
+    if changed and callable(diff_patch_fn):
+        maybe_patch = diff_patch_fn(repo_dir)
+        if inspect.isawaitable(maybe_patch):
+            resolved_patch = await maybe_patch
+            if isinstance(resolved_patch, str):
+                diff_patch = resolved_patch
 
+    if not results:
+        return VerificationResult(
+            repo_full_name=repo_full_name,
+            passed=True,
+            status="skipped",
+            skipped_reason=_SKIPPED_VERIFICATION_REASON,
+            checks=[],
+            changed_files=changed,
+            diff_stat=diff_stat,
+            diff_patch=diff_patch,
+        )
+
+    passed = all(r.passed for r in results)
     return VerificationResult(
         repo_full_name=repo_full_name,
         passed=passed,
+        status="passed" if passed else "failed",
         checks=results,
         changed_files=changed,
         diff_stat=diff_stat,
+        diff_patch=diff_patch,
     )

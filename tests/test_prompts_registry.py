@@ -22,12 +22,22 @@ def test_prompt_registry_loads_and_renders_v1_templates() -> None:
         repository_full_name="bank-org/core",
         summary="Update AML limit",
         clause_references="- C-1",
-        target_files="- rules.py",
-        implementation_steps="1. Update limit",
+        obligation_mappings="- **[C-1] `TXN_LIMIT`**: Current: 100k -> Required: 50k",
         check_commands="- uv run pytest",
         previous_failures="(none)",
     )
     assert "# Regulatory Compliance Implementation Task (`circ-123`)" in task_md
+
+    policy_mapper = registry.load("policy_mapper")
+    mapper_prompt = policy_mapper.render(
+        circular_id="circ-123",
+        repositories="- `bank-org/core` (default branch: `main`)",
+    )
+    assert "PolicyMappingSpec" in mapper_prompt
+
+    change_presenter = registry.load("change_presenter")
+    presenter_prompt = change_presenter.render(circular_id="circ-123")
+    assert "ChangePresentationSummary" in presenter_prompt
 
 
 def test_prompt_registry_respects_env_override_and_validates_vars(

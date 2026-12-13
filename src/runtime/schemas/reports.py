@@ -1,8 +1,10 @@
+from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 
 class CommandCheckResult(BaseModel):
-    """Result of a single deterministic test or backtest command."""
+    """Result of a single deterministic test or verification command."""
 
     command: list[str]
     exit_code: int
@@ -20,9 +22,31 @@ class VerificationResult(BaseModel):
 
     repo_full_name: str
     passed: bool
+    status: Literal["passed", "failed", "skipped"] = "passed"
+    skipped_reason: str | None = None
     checks: list[CommandCheckResult] = Field(default_factory=list)
     changed_files: list[str] = Field(default_factory=list)
     diff_stat: str = ""
+    diff_patch: str = ""
+
+
+class ObservedParameterChange(BaseModel):
+    """Concrete parameter or rule change observed in repository diffs for team review."""
+
+    repository: str
+    file_path: str
+    parameter_or_rule: str
+    previous_value: str
+    new_value: str
+    clause_id: str = ""
+    explanation: str = ""
+
+
+class ChangePresentationSummary(BaseModel):
+    """Team-facing summary of changed parameters and code deltas."""
+
+    overview: str = ""
+    parameter_changes: list[ObservedParameterChange] = Field(default_factory=list)
 
 
 class BankComplianceReport(BaseModel):
@@ -33,8 +57,12 @@ class BankComplianceReport(BaseModel):
 
     circular_id: str
     team_id: str
+    change_scope: Literal["maker_checker_db", "code_and_db", "code_only"] = "code_only"
     summary: str
     clause_references: list[str] = Field(default_factory=list)
-    obligation_mappings: list[dict[str, str]] = Field(default_factory=list)
+    obligation_mappings: list[dict[str, Any]] = Field(default_factory=list)
+    parameter_proposals: list[dict[str, Any]] = Field(default_factory=list)
+    parameter_changes: list[ObservedParameterChange] = Field(default_factory=list)
+    change_overview: str = ""
     verification_results: list[VerificationResult] = Field(default_factory=list)
     impact_analysis: str = ""
