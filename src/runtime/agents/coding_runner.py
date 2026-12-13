@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import shutil
 import stat
@@ -12,7 +13,50 @@ from runtime.schemas.compliance import ImplementationSpec
 from runtime.schemas.reports import CommandCheckResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
+logger = logging.getLogger(__name__)
+
 _STRIPPED_ENV_PREFIXES = ("AWS_", "GITHUB_", "SANDBOX_API_JWT", "TEMPORAL_")
+_MAX_FAILURE_DETAIL_CHARS = 1_800
+_BOX_NOISE_PREFIXES = (
+    "box: skipped tool ",
+    "box: running profile ",
+    "box: to reuse this box run:",
+    "box: policy history:",
+    "strands-box: note[",
+)
+
+
+def _strip_box_startup_notes(text: str) -> str:
+    """Remove verbose `strands-box: note[...]` disclosures so real errors stay visible."""
+    kept: list[str] = []
+    skipping_indented = False
+    for line in text.splitlines():
+        if line.startswith(_BOX_NOISE_PREFIXES):
+            skipping_indented = line.startswith("strands-box: note[")
+            continue
+        if skipping_indented and (not line.strip() or line.startswith("  ")):
+            continue
+        skipping_indented = False
+        if line.strip():
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def format_coding_agent_failure(result: CommandCheckResult) -> str:
+    """
+    Format a concise, tail-preserving failure message safe for Temporal's size limit
+    by stripping noisy `strands-box: note[...]` blocks before truncating from the front.
+    """
+    cleaned_err = _strip_box_startup_notes(result.stderr)
+    cleaned_out = _strip_box_startup_notes(result.stdout)
+    detail = (
+        cleaned_err or cleaned_out or result.stderr.strip() or result.stdout.strip()
+    )
+    if len(detail) > _MAX_FAILURE_DETAIL_CHARS:
+        detail = f"...[truncated]...\n{detail[-_MAX_FAILURE_DETAIL_CHARS:]}"
+    if detail:
+        return f"Coding agent exited with code {result.exit_code}: {detail}"
+    return f"Coding agent exited with code {result.exit_code} with no error output."
 
 
 def _resolve_goose_openai_endpoint(gateway_url: str) -> tuple[str, str]:
@@ -125,21 +169,37 @@ class CodingRunner:
         }
         env = _subprocess_env(stripped)
         gateway_url, api_key = settings.resolve_ai_gateway_config()
-        openai_host, openai_base_path = _resolve_goose_openai_endpoint(gateway_url)
+        parsed_gateway = urlparse(gateway_url)
         model_id = settings.resolve_model_id(ModelTier.CODING)
         env.update(
             {
-                "GOOSE_PROVIDER": "openai",
                 "GOOSE_MODEL": model_id,
                 "GOOSE_MODE": "auto",
                 "GOOSE_DISABLE_KEYRING": "1",
                 "GOOSE_PATH_ROOT": "/tmp/circulex-goose",
-                "OPENAI_API_KEY": api_key,
-                "OPENAI_BASE_URL": gateway_url,
-                "OPENAI_HOST": openai_host,
-                "OPENAI_BASE_PATH": openai_base_path,
             }
         )
+        if (
+            parsed_gateway.hostname == "generativelanguage.googleapis.com"
+            and "/openai" not in parsed_gateway.path
+        ):
+            env.update(
+                {
+                    "GOOSE_PROVIDER": "google",
+                    "GOOGLE_API_KEY": api_key,
+                }
+            )
+        else:
+            openai_host, openai_base_path = _resolve_goose_openai_endpoint(gateway_url)
+            env.update(
+                {
+                    "GOOSE_PROVIDER": "openai",
+                    "OPENAI_API_KEY": api_key,
+                    "OPENAI_BASE_URL": gateway_url,
+                    "OPENAI_HOST": openai_host,
+                    "OPENAI_BASE_PATH": openai_base_path,
+                }
+            )
         return env
 
     async def write_task_file(self, content: str) -> Path:
@@ -224,6 +284,14 @@ class CodingRunner:
             exit_code = 124
             stdout = ""
             stderr = f"Coding agent timed out after {timeout_seconds:.0f}s."
+
+        if exit_code != 0:
+            logger.error(
+                "Coding agent failed (exit=%s)\n--- stderr ---\n%s\n--- stdout ---\n%s",
+                exit_code,
+                stderr,
+                stdout,
+            )
 
         return CommandCheckResult(
             command=cmd,

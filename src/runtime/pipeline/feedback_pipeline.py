@@ -1,4 +1,8 @@
-from runtime.agents.coding_runner import CodingRunner, render_feedback_task_markdown
+from runtime.agents.coding_runner import (
+    CodingRunner,
+    format_coding_agent_failure,
+    render_feedback_task_markdown,
+)
 from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
 from runtime.infra.git_ops import GitOpsClient
@@ -52,9 +56,7 @@ async def apply_pr_feedback_impl(
     _set_stage(tracker, "applying_pr_feedback", payload.repository_full_name)
     coding_res = await runner.run(render_feedback_task_markdown(payload))
     if not coding_res.passed:
-        raise RuntimeError(
-            f"Coding agent exited with code {coding_res.exit_code}: {coding_res.stderr}"
-        )
+        raise RuntimeError(format_coding_agent_failure(coding_res))
 
     _set_stage(tracker, "verifying_feedback", payload.repository_full_name)
     verification = await verify_repository(

@@ -1,7 +1,11 @@
 import asyncio
 from pathlib import Path
 
-from runtime.agents.coding_runner import CodingRunner, render_global_task_markdown
+from runtime.agents.coding_runner import (
+    CodingRunner,
+    format_coding_agent_failure,
+    render_global_task_markdown,
+)
 from runtime.agents.interpreter import CircularInterpreterAgent
 from runtime.agents.policy_mapper import PolicyMapperAgent
 from runtime.config import settings
@@ -102,9 +106,7 @@ async def _run_coding_and_verification(
         task_md = render_global_task_markdown(spec, previous_failures=previous_failures)
         coding_res = await runner.run(task_md)
         if not coding_res.passed:
-            raise RuntimeError(
-                f"Coding agent exited with code {coding_res.exit_code}: {coding_res.stderr}"
-            )
+            raise RuntimeError(format_coding_agent_failure(coding_res))
 
         _set_stage(tracker, "verifying_repositories", f"attempt={attempt}")
         previous_failures.clear()

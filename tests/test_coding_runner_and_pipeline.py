@@ -8,6 +8,7 @@ import pytest
 from runtime.agents.coding_runner import (
     CodingRunner,
     _resolve_goose_openai_endpoint,
+    format_coding_agent_failure,
     render_global_task_markdown,
 )
 from runtime.config import settings
@@ -251,6 +252,7 @@ def test_box_profile_and_dogwood_policy_follow_strands_box_constraints() -> None
         "OPENAI_HOST",
         "OPENAI_BASE_PATH",
         "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
     ):
         assert agent_env[var] == {"from": f"env:{var}"}
 
@@ -313,3 +315,39 @@ async def test_coding_runner_builds_box_run_command(
         ".circulex/task.md",
     ]
     assert captured["cwd"] == str(settings.workspace_dir)
+
+
+def test_format_coding_agent_failure_strips_box_notes_and_preserves_tail() -> None:
+    noisy_notes = "\n".join(
+        [
+            "box: skipped tool rg (@box/rg): rg is not on PATH",
+            "box: running profile circulex-goose with box ID b-123",
+            "strands-box: note[B0201]: [tool.node] runs /home/ubuntu/.local/bin/mise:",
+            "  read        /opt/circulex/workspace  (read-write)",
+            "  write       /opt/circulex/workspace  (read-write)",
+            "strands-box: note[B0201]: [tool.npm] runs /home/ubuntu/.local/bin/mise:",
+            *[
+                "  read        /home/ubuntu/.strands/box/storage/item"
+                for _ in range(120)
+            ],
+            "Error: real goose failure at the end",
+        ]
+    )
+    msg = format_coding_agent_failure(
+        CommandCheckResult(command=["box"], exit_code=1, stderr=noisy_notes)
+    )
+    assert "strands-box: note[" not in msg
+    assert "real goose failure at the end" in msg
+    assert len(msg) < 2000
+
+
+def test_coding_runner_configures_google_provider_for_gemini_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        settings, "AI_GATEWAY_URL", "https://generativelanguage.googleapis.com"
+    )
+    env = CodingRunner()._build_sandbox_env()
+    assert env["GOOSE_PROVIDER"] == "google"
+    assert env["GOOGLE_API_KEY"] == "gw-secret"
