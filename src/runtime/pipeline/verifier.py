@@ -12,6 +12,7 @@ from runtime.schemas.reports import CommandCheckResult, VerificationResult
 
 logger = logging.getLogger(__name__)
 _MAX_OUTPUT_CHARS = 12_000
+_MAX_FAILURE_OUTPUT_CHARS = 1_800
 _SKIPPED_VERIFICATION_REASON = (
     "No automated test, typecheck, lint, or build checks found in repository; "
     "verification skipped."
@@ -34,10 +35,26 @@ def _subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _truncate_output(text: str) -> str:
-    if len(text) <= _MAX_OUTPUT_CHARS:
+def truncate_tail(text: str, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
+    """Preserve the trailing `max_chars` characters when command output exceeds the limit."""
+    if len(text) <= max_chars:
         return text
-    return f"...[truncated]...\n{text[-_MAX_OUTPUT_CHARS:]}"
+    return f"...[truncated]...\n{text[-max_chars:]}"
+
+
+def format_verification_failures(
+    verification: VerificationResult,
+    *,
+    max_check_chars: int = _MAX_FAILURE_OUTPUT_CHARS,
+) -> str:
+    """Format failing verification checks with bounded tail output for retries and errors."""
+    parts = [
+        f"`{' '.join(check.command)}` (exit={check.exit_code}):\n"
+        f"{truncate_tail((check.stderr or check.stdout or '').strip(), max_check_chars)}"
+        for check in verification.checks
+        if not check.passed
+    ]
+    return "\n\n".join(parts)
 
 
 async def run_command_checked(
@@ -81,8 +98,8 @@ async def run_command_checked(
             proc.communicate(), timeout=timeout_seconds
         )
         exit_code = proc.returncode if proc.returncode is not None else 1
-        stdout = _truncate_output(stdout_b.decode("utf-8", errors="replace"))
-        stderr = _truncate_output(stderr_b.decode("utf-8", errors="replace"))
+        stdout = truncate_tail(stdout_b.decode("utf-8", errors="replace"))
+        stderr = truncate_tail(stderr_b.decode("utf-8", errors="replace"))
     except TimeoutError:
         proc.kill()
         await proc.wait()

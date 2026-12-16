@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -7,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from runtime.config import ModelTier, settings
-from runtime.pipeline.verifier import _subprocess_env
+from runtime.pipeline.verifier import _subprocess_env, truncate_tail
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
 from runtime.schemas.reports import CommandCheckResult
@@ -49,11 +50,10 @@ def format_coding_agent_failure(result: CommandCheckResult) -> str:
     """
     cleaned_err = _strip_box_startup_notes(result.stderr)
     cleaned_out = _strip_box_startup_notes(result.stdout)
-    detail = (
-        cleaned_err or cleaned_out or result.stderr.strip() or result.stdout.strip()
+    detail = truncate_tail(
+        cleaned_err or cleaned_out or result.stderr.strip() or result.stdout.strip(),
+        _MAX_FAILURE_DETAIL_CHARS,
     )
-    if len(detail) > _MAX_FAILURE_DETAIL_CHARS:
-        detail = f"...[truncated]...\n{detail[-_MAX_FAILURE_DETAIL_CHARS:]}"
     if detail:
         return f"Coding agent exited with code {result.exit_code}: {detail}"
     return f"Coding agent exited with code {result.exit_code} with no error output."
@@ -176,19 +176,42 @@ def render_global_task_markdown(
     )
 
 
-def render_feedback_task_markdown(payload: ApplyPrFeedbackInput) -> str:
+def render_feedback_task_markdown(
+    payload: ApplyPrFeedbackInput,
+    *,
+    detected_commands: list[list[str]] | None = None,
+    previous_failures: str = "",
+    registry: PromptRegistry | None = None,
+) -> str:
     """Render a focused PR review feedback task into `/opt/circulex/workspace/.circulex/task.md`."""
+    template = (registry or PromptRegistry()).load("feedback_task")
     repo_dir_name = _repo_dir_name(payload.repository_full_name)
-    return (
-        f"# PR Review Feedback Task (`{payload.circular_id}`)\n\n"
-        f"**Target Repository:** `{payload.repository_full_name}` (directory: `./{repo_dir_name}`)\n"
-        f"**Pull Request:** #{payload.pr_number}\n\n"
-        f"## Reviewer Feedback\n{payload.feedback}\n\n"
-        "## Constraints\n"
-        f"- Apply the requested changes in `./{repo_dir_name}` (using sibling repos read-only if needed).\n"
-        "- Update/add tests covering the feedback.\n"
-        "- Do NOT attempt to push or access external network services.\n"
+    checks = [f"`{' '.join(cmd)}`" for cmd in (detected_commands or []) if cmd]
+    verification_constraint = (
+        "Update/add tests covering the feedback and ensure all verification commands pass."
+        if checks
+        else "Update/add tests covering the feedback if automated tests exist in the repository."
     )
+    return template.render(
+        circular_id=payload.circular_id,
+        repository_full_name=payload.repository_full_name,
+        repo_dir_name=repo_dir_name,
+        pr_number=payload.pr_number,
+        feedback=payload.feedback.strip(),
+        check_commands=_format_bullets(
+            checks, empty_label="(none detected; repository checks skipped)"
+        ),
+        previous_failures=previous_failures.strip() or "(none)",
+        verification_constraint=verification_constraint,
+    )
+
+
+async def _kill_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await proc.wait()
 
 
 class CodingRunner:
@@ -320,11 +343,13 @@ class CodingRunner:
             stdout = stdout_b.decode("utf-8", errors="replace")
             stderr = stderr_b.decode("utf-8", errors="replace")
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_process(proc)
             exit_code = 124
             stdout = ""
             stderr = f"Coding agent timed out after {timeout_seconds:.0f}s."
+        except BaseException:
+            await _kill_process(proc)
+            raise
 
         if exit_code != 0:
             logger.error(

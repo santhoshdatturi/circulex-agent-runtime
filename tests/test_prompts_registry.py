@@ -39,6 +39,20 @@ def test_prompt_registry_loads_and_renders_v1_templates() -> None:
     presenter_prompt = change_presenter.render(circular_id="circ-123")
     assert "ChangePresentationSummary" in presenter_prompt
 
+    feedback_task = registry.load("feedback_task")
+    feedback_prompt = feedback_task.render(
+        circular_id="circ-123",
+        repository_full_name="bank-org/core",
+        repo_dir_name="core",
+        pr_number=7,
+        feedback="Tighten validation.",
+        check_commands="- `uv run pytest`",
+        previous_failures="(none)",
+        verification_constraint="Update/add tests covering the feedback and ensure all verification commands pass.",
+    )
+    assert "# PR Review Feedback Task (`circ-123`)" in feedback_prompt
+    assert "Pull Request:** #7" in feedback_prompt
+
 
 def test_prompt_registry_respects_env_override_and_validates_vars(
     monkeypatch: pytest.MonkeyPatch,

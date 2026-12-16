@@ -116,6 +116,7 @@ class GitOpsClient:
             )
         else:
             await run_git(["fetch", "origin"], cwd=repo_dir, token=token)
+            await self.reset_working_tree(repo_dir)
 
         await run_git(["checkout", "-B", branch_name], cwd=repo_dir)
 
@@ -123,6 +124,11 @@ class GitOpsClient:
         await run_git(["config", "user.email", self._author_email], cwd=repo_dir)
         await _ensure_circulex_excluded(repo_dir)
         return repo_dir
+
+    async def reset_working_tree(self, repo_dir: Path) -> None:
+        """Discard uncommitted changes from a prior failed attempt while preserving `.circulex/`."""
+        await run_git(["reset", "--hard", "HEAD"], cwd=repo_dir)
+        await run_git(["clean", "-fd", "-e", ".circulex/"], cwd=repo_dir)
 
     async def changed_files(self, repo_dir: Path) -> list[str]:
         """Return modified/untracked files (excluding `.circulex/`)."""

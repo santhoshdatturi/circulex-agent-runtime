@@ -64,3 +64,36 @@ async def test_git_ops_excludes_circulex_and_pushes_to_remote(tmp_path: Path) ->
             token="ghs_super_secret",
         )
     assert "ghs_super_secret" not in str(exc_info.value)
+
+    # Verify reset_working_tree and clone_or_checkout discard dirty changes while preserving `.circulex/`
+    (repo_dir / "rule.py").write_text("LIMIT = 999\n", encoding="utf-8")
+    (repo_dir / "stray_file.py").write_text("oops\n", encoding="utf-8")
+    await git_ops.reset_working_tree(repo_dir)
+    assert (repo_dir / "rule.py").read_text(encoding="utf-8") == "LIMIT = 100\n"
+    assert not (repo_dir / "stray_file.py").exists()
+    assert (repo_dir / ".circulex" / "task.md").read_text(
+        encoding="utf-8"
+    ) == "secret task"
+
+    # Simulate dirty state on an existing clone before a retry checkout via clone_or_checkout
+    (repo_dir / "rule.py").write_text("LIMIT = 777\n", encoding="utf-8")
+    (repo_dir / "retry_stray.py").write_text("leftover\n", encoding="utf-8")
+    await run_git(
+        [
+            "config",
+            f"url.{bare_remote.as_uri()}.insteadOf",
+            "https://github.com/org/core-rules.git",
+        ],
+        cwd=repo_dir,
+    )
+    await git_ops.clone_or_checkout(
+        full_name="org/core-rules",
+        default_branch="main",
+        branch_name="circulex/circ-1",
+        token="ghs_retry",
+    )
+    assert (repo_dir / "rule.py").read_text(encoding="utf-8") == "LIMIT = 100\n"
+    assert not (repo_dir / "retry_stray.py").exists()
+    assert (repo_dir / ".circulex" / "task.md").read_text(
+        encoding="utf-8"
+    ) == "secret task"

@@ -1,19 +1,23 @@
+import asyncio
 import re
 import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from runtime.agents.coding_runner import (
     CodingRunner,
     _resolve_goose_openai_endpoint,
     format_coding_agent_failure,
+    render_feedback_task_markdown,
     render_global_task_markdown,
 )
 from runtime.config import settings
 from runtime.infra.git_ops import GitOpsClient, run_git
 from runtime.pipeline import compliance_pipeline as cp_module
+from runtime.pipeline import feedback_pipeline as fb_module
 from runtime.schemas.compliance import (
     ImplementationSpec,
     ObligationMapping,
@@ -28,7 +32,11 @@ from runtime.schemas.reports import (
     ObservedParameterChange,
     VerificationResult,
 )
-from runtime.schemas.temporal import RunCompliancePipelineInput, TargetRepositorySpec
+from runtime.schemas.temporal import (
+    ApplyPrFeedbackInput,
+    RunCompliancePipelineInput,
+    TargetRepositorySpec,
+)
 
 
 def _configure_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -617,3 +625,162 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
     assert report.parameter_proposals[0]["parameter_key"] == "UPI_NEW_PAYEE_CAP_INR"
     assert report.parameter_proposals[0]["proposed_value"] == "25000"
     assert report.obligation_mappings[1]["parameter_proposal"] is None
+
+
+async def test_feedback_pipeline_retries_verification_and_reports_detailed_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "MAX_CODING_ATTEMPTS", 2)
+    monkeypatch.setattr(fb_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        fb_module,
+        "detect_default_check_commands",
+        lambda _dir: [["uv", "run", "pytest"]],
+    )
+
+    repo_dir = tmp_path / "workspace" / "core-rules"
+    repo_dir.mkdir(parents=True)
+
+    backend = MagicMock()
+    backend.get_token_for_repository = AsyncMock(return_value="ghs_tok")
+    git_ops = MagicMock()
+    git_ops.clone_or_checkout = AsyncMock(return_value=repo_dir)
+    git_ops.commit_and_push = AsyncMock(return_value=True)
+    pr_client = MagicMock()
+    pr_client.post_pr_comment = AsyncMock()
+
+    prompts: list[str] = []
+
+    async def _fake_run(task_md: str) -> CommandCheckResult:
+        prompts.append(task_md)
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    runner = MagicMock()
+    runner.run = AsyncMock(side_effect=_fake_run)
+
+    # 1. Fails verification on attempt 1, passes on attempt 2 -> self-heals & pushes
+    verify_results = [
+        VerificationResult(
+            repo_full_name="santhoshdatturi/core-rules",
+            passed=False,
+            status="failed",
+            checks=[
+                CommandCheckResult(
+                    command=["uv", "run", "pytest"],
+                    exit_code=1,
+                    stderr="AssertionError: expected 200",
+                )
+            ],
+            changed_files=["tests/test_rules.py"],
+        ),
+        VerificationResult(
+            repo_full_name="santhoshdatturi/core-rules",
+            passed=True,
+            status="passed",
+            checks=[CommandCheckResult(command=["uv", "run", "pytest"], exit_code=0)],
+            changed_files=["tests/test_rules.py"],
+        ),
+    ]
+    monkeypatch.setattr(
+        fb_module,
+        "verify_repository",
+        AsyncMock(side_effect=verify_results),
+    )
+
+    payload = ApplyPrFeedbackInput(
+        circular_id="circ-123",
+        team_id="team-1",
+        repository_full_name="santhoshdatturi/core-rules",
+        pr_number=1,
+        feedback="Make the tests more robust",
+    )
+    await fb_module.apply_pr_feedback_impl(
+        payload,
+        backend=backend,
+        git_ops=git_ops,
+        pr_client=pr_client,
+        coding_runner=runner,
+    )
+
+    assert len(prompts) == 2
+    assert "`uv run pytest`" in prompts[0]
+    assert "AssertionError: expected 200" in prompts[1]
+    git_ops.commit_and_push.assert_awaited_once()
+    pr_client.post_pr_comment.assert_awaited_once()
+
+    scriptless_prompt = render_feedback_task_markdown(payload, detected_commands=[])
+    assert "(none detected; repository checks skipped)" in scriptless_prompt
+    assert "ensure all verification commands pass" not in scriptless_prompt
+
+    # 2. All attempts fail -> raises non-retryable ApplicationError with failing command output
+    monkeypatch.setattr(
+        fb_module,
+        "verify_repository",
+        AsyncMock(
+            return_value=VerificationResult(
+                repo_full_name="santhoshdatturi/core-rules",
+                passed=False,
+                status="failed",
+                checks=[
+                    CommandCheckResult(
+                        command=["uv", "run", "pytest"],
+                        exit_code=1,
+                        stderr="FAILED tests/test_rules.py::test_cap",
+                    )
+                ],
+                changed_files=["tests/test_rules.py"],
+            )
+        ),
+    )
+    with pytest.raises(
+        ApplicationError, match=r"FAILED tests/test_rules\.py::test_cap"
+    ) as exc_info:
+        await fb_module.apply_pr_feedback_impl(
+            payload,
+            backend=backend,
+            git_ops=git_ops,
+            pr_client=pr_client,
+            coding_runner=runner,
+        )
+    assert exc_info.value.non_retryable is True
+
+
+async def test_coding_runner_kills_subprocess_when_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    started = asyncio.Event()
+
+    class _HangingProc:
+        returncode: int | None = None
+        killed = False
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            started.set()
+            await asyncio.sleep(60)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    proc = _HangingProc()
+
+    async def _fake_exec(*_cmd: str, **_kwargs: object) -> _HangingProc:
+        return proc
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_exec)
+    task = asyncio.create_task(CodingRunner().run("# Task"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert proc.killed is True
+    assert proc.waited is True

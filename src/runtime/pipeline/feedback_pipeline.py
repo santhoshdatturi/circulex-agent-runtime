@@ -1,3 +1,7 @@
+from pathlib import Path
+
+from temporalio.exceptions import ApplicationError
+
 from runtime.agents.coding_runner import (
     CodingRunner,
     format_coding_agent_failure,
@@ -7,14 +11,69 @@ from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
 from runtime.infra.git_ops import GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
-from runtime.pipeline.verifier import verify_repository
+from runtime.pipeline.check_detector import detect_default_check_commands
+from runtime.pipeline.toolchain import prepare_repo_toolchain
+from runtime.pipeline.verifier import (
+    format_verification_failures,
+    truncate_tail,
+    verify_repository,
+)
+from runtime.schemas.reports import VerificationResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
-from runtime.worker.heartbeat import HeartbeatTracker
+from runtime.worker.heartbeat import HeartbeatTracker, set_stage
+
+_MAX_ERROR_DETAIL_CHARS = 1_800
 
 
-def _set_stage(tracker: HeartbeatTracker | None, stage: str, detail: str = "") -> None:
-    if tracker is not None:
-        tracker.set_stage(stage, detail)
+async def _run_feedback_verification(
+    payload: ApplyPrFeedbackInput,
+    *,
+    repo_dir: Path,
+    detected_commands: list[list[str]],
+    runner: CodingRunner,
+    git: GitOpsClient,
+    tracker: HeartbeatTracker | None,
+) -> VerificationResult:
+    previous_failures = ""
+    for attempt in range(1, settings.MAX_CODING_ATTEMPTS + 1):
+        set_stage(
+            tracker,
+            "applying_pr_feedback",
+            f"{payload.repository_full_name} (attempt={attempt})",
+        )
+        task_md = render_feedback_task_markdown(
+            payload,
+            detected_commands=detected_commands,
+            previous_failures=previous_failures,
+        )
+        coding_res = await runner.run(task_md)
+        if not coding_res.passed:
+            raise RuntimeError(format_coding_agent_failure(coding_res))
+
+        set_stage(
+            tracker,
+            "verifying_feedback",
+            f"{payload.repository_full_name} (attempt={attempt})",
+        )
+        verification = await verify_repository(
+            repo_dir,
+            repo_full_name=payload.repository_full_name,
+            git_ops=git,
+            commands=detected_commands,
+        )
+        if verification.passed:
+            return verification
+        previous_failures = format_verification_failures(verification)
+
+    detail = truncate_tail(
+        previous_failures or "Repository verification checks failed.",
+        _MAX_ERROR_DETAIL_CHARS,
+    )
+    raise ApplicationError(
+        f"Verification failed after applying PR feedback on "
+        f"{payload.repository_full_name}:\n{detail}",
+        non_retryable=True,
+    )
 
 
 async def apply_pr_feedback_impl(
@@ -33,7 +92,7 @@ async def apply_pr_feedback_impl(
     runner = coding_runner or CodingRunner()
 
     branch_name = f"circulex/{payload.circular_id}"
-    _set_stage(
+    set_stage(
         tracker,
         "refreshing_tokens",
         f"{payload.repository_full_name}#{payload.pr_number}",
@@ -47,22 +106,16 @@ async def apply_pr_feedback_impl(
         token=token,
     )
 
-    _set_stage(tracker, "applying_pr_feedback", payload.repository_full_name)
-    coding_res = await runner.run(render_feedback_task_markdown(payload))
-    if not coding_res.passed:
-        raise RuntimeError(format_coding_agent_failure(coding_res))
-
-    _set_stage(tracker, "verifying_feedback", payload.repository_full_name)
-    verification = await verify_repository(
-        repo_dir,
-        repo_full_name=payload.repository_full_name,
-        git_ops=git,
-        commands=None,
+    await prepare_repo_toolchain(repo_dir)
+    detected_commands = detect_default_check_commands(repo_dir)
+    verification = await _run_feedback_verification(
+        payload,
+        repo_dir=repo_dir,
+        detected_commands=detected_commands,
+        runner=runner,
+        git=git,
+        tracker=tracker,
     )
-    if not verification.passed:
-        raise RuntimeError(
-            f"Verification failed after applying PR feedback on {payload.repository_full_name}"
-        )
 
     if verification.changed_files:
         token = await backend_client.get_token_for_repository(

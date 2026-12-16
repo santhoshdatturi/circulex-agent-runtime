@@ -24,6 +24,12 @@ class HeartbeatTracker:
         return data
 
 
+def set_stage(tracker: HeartbeatTracker | None, stage: str, detail: str = "") -> None:
+    """Update the active stage on `tracker` when running inside a heartbeat scope."""
+    if tracker is not None:
+        tracker.set_stage(stage, detail)
+
+
 def _emit_heartbeat(payload: dict[str, str]) -> None:
     if activity.in_activity():
         activity.heartbeat(payload)

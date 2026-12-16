@@ -23,7 +23,7 @@ from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.checkpoints import CheckpointStore
 from runtime.pipeline.document_loader import load_circular_markdown
 from runtime.pipeline.toolchain import prepare_repo_toolchain
-from runtime.pipeline.verifier import verify_repository
+from runtime.pipeline.verifier import format_verification_failures, verify_repository
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
 from runtime.schemas.reports import (
     BankComplianceReport,
@@ -35,18 +35,13 @@ from runtime.schemas.temporal import (
     RunCompliancePipelineInput,
     TargetRepositorySpec,
 )
-from runtime.worker.heartbeat import HeartbeatTracker
+from runtime.worker.heartbeat import HeartbeatTracker, set_stage
 
 logger = logging.getLogger(__name__)
 
 
 def _escape_md_cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
-
-
-def _set_stage(tracker: HeartbeatTracker | None, stage: str, detail: str = "") -> None:
-    if tracker is not None:
-        tracker.set_stage(stage, detail)
 
 
 def _extract_team_id(s3_object_key: str) -> str:
@@ -184,7 +179,7 @@ async def _run_coding_and_verification(
     }
 
     for attempt in range(1, settings.MAX_CODING_ATTEMPTS + 1):
-        _set_stage(tracker, "running_coding_agent", f"attempt={attempt}")
+        set_stage(tracker, "running_coding_agent", f"attempt={attempt}")
         task_md = render_global_task_markdown(
             spec,
             parsed=parsed,
@@ -195,7 +190,7 @@ async def _run_coding_and_verification(
         if not coding_res.passed:
             raise RuntimeError(format_coding_agent_failure(coding_res))
 
-        _set_stage(tracker, "verifying_repositories", f"attempt={attempt}")
+        set_stage(tracker, "verifying_repositories", f"attempt={attempt}")
         previous_failures.clear()
         verifications.clear()
         for full_name, repo_dir in repo_dirs.items():
@@ -207,11 +202,7 @@ async def _run_coding_and_verification(
             )
             verifications[full_name] = ver
             if ver.changed_files and not ver.passed:
-                previous_failures[full_name] = "\n\n".join(
-                    f"`{' '.join(c.command)}` (exit={c.exit_code}):\n{c.stderr or c.stdout}"
-                    for c in ver.checks
-                    if not c.passed
-                )
+                previous_failures[full_name] = format_verification_failures(ver)
 
         if not previous_failures:
             return verifications
@@ -383,12 +374,12 @@ async def run_compliance_pipeline_impl(
     runner = coding_runner or CodingRunner()
     presenter = change_presenter or ChangePresenterAgent()
 
-    _set_stage(tracker, "fetching_circular", payload.s3_object_key)
+    set_stage(tracker, "fetching_circular", payload.s3_object_key)
     circular_path = await download_circular(
         payload.s3_object_key, settings.circulars_dir
     )
 
-    _set_stage(tracker, "interpreting_circular")
+    set_stage(tracker, "interpreting_circular")
     parsed = await checkpoints.load("01_parsed_circular", ParsedCircular)
     if parsed is None:
         circular_md = await load_circular_markdown(circular_path)
@@ -397,7 +388,7 @@ async def run_compliance_pipeline_impl(
         )
         await checkpoints.save("01_parsed_circular", parsed)
 
-    _set_stage(tracker, "mapping_obligations")
+    set_stage(tracker, "mapping_obligations")
     spec = await checkpoints.load("02_implementation_spec", ImplementationSpec)
     if spec is None:
         mcp_servers = await backend_client.get_mcp_servers()
@@ -408,7 +399,7 @@ async def run_compliance_pipeline_impl(
         await checkpoints.save("02_implementation_spec", spec)
 
     branch_name = f"circulex/{payload.circular_id}"
-    _set_stage(tracker, "preparing_repositories")
+    set_stage(tracker, "preparing_repositories")
     repo_dirs = await _prepare_repositories(
         payload.repositories,
         branch_name=branch_name,
@@ -436,7 +427,7 @@ async def run_compliance_pipeline_impl(
         )
 
     modified_verifications = [ver for _, _, ver in modified_repos]
-    _set_stage(tracker, "summarizing_changes")
+    set_stage(tracker, "summarizing_changes")
     if modified_verifications:
         try:
             presentation = await presenter.run(
@@ -464,7 +455,7 @@ async def run_compliance_pipeline_impl(
 
     pr_results: list[PullRequestResult] = []
     if modified_repos:
-        _set_stage(tracker, "pushing_and_opening_prs")
+        set_stage(tracker, "pushing_and_opening_prs")
         pr_results = await _open_pull_requests(
             modified_repos=modified_repos,
             repo_by_name={r.full_name: r for r in payload.repositories},
