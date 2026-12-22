@@ -6,6 +6,7 @@ from strands.models.model import Model
 from runtime.agents.interpreter import CircularInterpreterAgent
 from runtime.agents.model_factory import build_model
 from runtime.agents.policy_mapper import PolicyMapperAgent
+from runtime.infra.usage_tracker import UsageTracker, record_strands_usage
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
 from runtime.schemas.temporal import (
@@ -50,6 +51,7 @@ class SupervisorAgent:
         mcp_servers: list[SandboxMcpServer],
         run_coding_fn: CodingToolFn,
         verify_fn: VerifyToolFn,
+        usage_tracker: UsageTracker | None = None,
     ) -> str:
         parsed_holder: dict[str, ParsedCircular] = {}
         spec_holder: dict[str, ImplementationSpec] = {}
@@ -58,7 +60,9 @@ class SupervisorAgent:
         async def interpret_circular() -> str:
             """Extract structured regulatory clauses from the circular document."""
             parsed = await self._interpreter.run(
-                circular_id=circular_id, circular_text=circular_text
+                circular_id=circular_id,
+                circular_text=circular_text,
+                usage_tracker=usage_tracker,
             )
             parsed_holder["parsed"] = parsed
             return parsed.model_dump_json(indent=2)
@@ -72,6 +76,7 @@ class SupervisorAgent:
             spec = await self._policy_mapper.run(
                 parsed=parsed,
                 mcp_servers=mcp_servers,
+                usage_tracker=usage_tracker,
             )
             spec_holder["spec"] = spec
             return spec.model_dump_json(indent=2)
@@ -111,5 +116,12 @@ class SupervisorAgent:
         )
         result = await agent.invoke_async(
             f"Implement regulatory circular `{circular_id}` across all target repositories."
+        )
+        record_strands_usage(
+            stage="supervisor",
+            model=model,
+            fallback_tier=template.model_tier,
+            result=result,
+            usage_tracker=usage_tracker,
         )
         return str(result)

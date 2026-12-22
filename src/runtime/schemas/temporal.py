@@ -86,3 +86,32 @@ class SandboxMcpServersResponse(BaseModel):
 
     circular_id: str
     servers: list[SandboxMcpServer] = Field(default_factory=list)
+
+
+class SandboxAiUsageItem(BaseModel):
+    """Single LLM invocation/stage token usage item reported by the sandbox."""
+
+    idempotency_key: str
+    pipeline_phase: str
+    stage: str
+    model_id: str
+    provider: str | None = None
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    cache_write_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(ge=0)
+
+
+class SandboxUsageIngestRequest(BaseModel):
+    """Payload for POST /v1/internal/sandboxes/{circular_id}/usage."""
+
+    events: list[SandboxAiUsageItem] = Field(default_factory=list)
+
+
+class SandboxUsageIngestResponse(BaseModel):
+    """Response from POST /v1/internal/sandboxes/{circular_id}/usage."""
+
+    circular_id: str
+    recorded_count: int
+    duplicate_count: int

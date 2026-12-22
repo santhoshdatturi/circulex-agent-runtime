@@ -6,9 +6,12 @@ import httpx
 
 from runtime.config import settings
 from runtime.schemas.temporal import (
+    SandboxAiUsageItem,
     SandboxGitHubTokensResponse,
     SandboxMcpServer,
     SandboxMcpServersResponse,
+    SandboxUsageIngestRequest,
+    SandboxUsageIngestResponse,
     ScopedGitHubToken,
 )
 
@@ -20,9 +23,10 @@ def _normalize_v1_base(backend_api_url: str) -> str:
 
 class BackendSandboxClient:
     """
-    Client for the two sandbox-authenticated circulex-backend endpoints:
+    Client for the sandbox-authenticated circulex-backend endpoints:
     - POST /v1/internal/sandboxes/{circular_id}/github-token
     - POST /v1/internal/sandboxes/{circular_id}/mcp-servers
+    - POST /v1/internal/sandboxes/{circular_id}/usage
     """
 
     def __init__(
@@ -54,7 +58,9 @@ class BackendSandboxClient:
             for token in self._cached_tokens
         )
 
-    async def _post_json(self, path: str) -> dict[str, object]:
+    async def _post_json(
+        self, path: str, *, json_body: dict[str, object] | None = None
+    ) -> dict[str, object]:
         url = f"{self._v1_base}{path}"
         client_cm = (
             nullcontext(self._http_client)
@@ -62,7 +68,11 @@ class BackendSandboxClient:
             else httpx.AsyncClient(timeout=30.0)
         )
         async with client_cm as client:
-            resp = await client.post(url, headers=self._headers())
+            resp = await client.post(
+                url,
+                headers=self._headers(),
+                json=json_body,
+            )
             resp.raise_for_status()
             return resp.json()
 
@@ -99,6 +109,19 @@ class BackendSandboxClient:
         )
         parsed = SandboxMcpServersResponse.model_validate(raw)
         return parsed.servers
+
+    async def report_ai_usage(
+        self, events: list[SandboxAiUsageItem]
+    ) -> SandboxUsageIngestResponse | None:
+        """Report LLM token usage events for this circular to circulex-backend."""
+        if not events:
+            return None
+        payload = SandboxUsageIngestRequest(events=events)
+        raw = await self._post_json(
+            f"/internal/sandboxes/{self._circular_id}/usage",
+            json_body=payload.model_dump(mode="json"),
+        )
+        return SandboxUsageIngestResponse.model_validate(raw)
 
 
 _http_client: httpx.AsyncClient | None = None

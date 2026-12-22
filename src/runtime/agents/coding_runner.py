@@ -6,8 +6,14 @@ import shutil
 import stat
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from runtime.config import ModelTier, settings
+from runtime.infra.usage_tracker import (
+    UsageTracker,
+    extract_goose_usage_from_session_db,
+    get_active_usage_tracker,
+)
 from runtime.pipeline.verifier import _subprocess_env, truncate_tail
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
@@ -310,11 +316,15 @@ class CodingRunner:
         task_markdown: str,
         *,
         timeout_seconds: float = 1800.0,
+        usage_tracker: UsageTracker | None = None,
+        stage: str = "coding_goose",
     ) -> CommandCheckResult:
         """Write `/opt/circulex/workspace/.circulex/task.md` and run Goose inside `box`."""
         task_file = await self.write_task_file(task_markdown)
         rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
         profile_path = await asyncio.to_thread(self._resolve_profile_path)
+        session_name = f"circulex-{uuid4().hex[:12]}"
+        env = self._build_sandbox_env()
         cmd = [
             "box",
             "run",
@@ -322,7 +332,8 @@ class CodingRunner:
             str(profile_path),
             "--",
             "run",
-            "--no-session",
+            "--name",
+            session_name,
             "--with-builtin",
             "developer",
             "-i",
@@ -333,7 +344,7 @@ class CodingRunner:
             cwd=str(settings.workspace_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=self._build_sandbox_env(),
+            env=env,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
@@ -350,6 +361,26 @@ class CodingRunner:
         except BaseException:
             await _kill_process(proc)
             raise
+        finally:
+            tracker = usage_tracker or get_active_usage_tracker()
+            if tracker is not None:
+                goose_root = Path(env.get("GOOSE_PATH_ROOT", "/tmp/circulex-goose"))
+                tokens = await asyncio.to_thread(
+                    extract_goose_usage_from_session_db,
+                    goose_root,
+                    session_name,
+                )
+                if tokens is not None:
+                    in_tok, out_tok, total_tok = tokens
+                    tracker.record_tokens(
+                        stage=stage,
+                        model_id=env.get("GOOSE_MODEL")
+                        or settings.resolve_model_id(ModelTier.CODING),
+                        provider=env.get("GOOSE_PROVIDER"),
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        total_tokens=total_tok,
+                    )
 
         if exit_code != 0:
             logger.error(

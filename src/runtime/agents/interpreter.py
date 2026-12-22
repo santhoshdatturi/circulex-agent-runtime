@@ -2,6 +2,7 @@ from strands import Agent
 from strands.models.model import Model
 
 from runtime.agents.model_factory import build_model
+from runtime.infra.usage_tracker import UsageTracker, record_strands_usage
 from runtime.pipeline.document_loader import chunk_markdown
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ParsedCircular, RegulatoryClause
@@ -22,7 +23,13 @@ class CircularInterpreterAgent:
         self._registry = registry or PromptRegistry()
         self._model = model
 
-    async def run(self, *, circular_id: str, circular_text: str) -> ParsedCircular:
+    async def run(
+        self,
+        *,
+        circular_id: str,
+        circular_text: str,
+        usage_tracker: UsageTracker | None = None,
+    ) -> ParsedCircular:
         template = self._registry.load("interpreter")
         system_prompt = template.render(circular_id=circular_id)
         model = (
@@ -44,6 +51,13 @@ class CircularInterpreterAgent:
             result = await agent.invoke_async(
                 f"Parse regulatory circular `{circular_id}` "
                 f"(part {idx}/{len(chunks)}):\n\n{chunk}"
+            )
+            record_strands_usage(
+                stage="interpreter",
+                model=model,
+                fallback_tier=template.model_tier,
+                result=result,
+                usage_tracker=usage_tracker,
             )
             if not isinstance(result.structured_output, ParsedCircular):
                 raise RuntimeError(

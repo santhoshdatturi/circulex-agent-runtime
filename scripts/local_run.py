@@ -33,12 +33,15 @@ from runtime.config import ModelTier, settings
 from runtime.infra.backend_client import BackendSandboxClient
 from runtime.infra.git_ops import GitOpsClient, _ensure_circulex_excluded, run_git
 from runtime.infra.github_pr import GitHubPrClient
+from runtime.infra.usage_tracker import UsageTracker
 from runtime.pipeline import compliance_pipeline as cp_module
 from runtime.pipeline.verifier import run_command_checked, verify_repository
 from runtime.schemas.reports import BankComplianceReport, CommandCheckResult
 from runtime.schemas.temporal import (
     RunCompliancePipelineInput,
+    SandboxAiUsageItem,
     SandboxMcpServer,
+    SandboxUsageIngestResponse,
     TargetRepositorySpec,
 )
 
@@ -234,6 +237,24 @@ class _LocalBackendStub(BackendSandboxClient):
     async def get_token_for_repository(self, full_name: str) -> str:
         return f"local-token-{full_name}"
 
+    @override
+    async def report_ai_usage(
+        self, events: list[SandboxAiUsageItem]
+    ) -> SandboxUsageIngestResponse | None:
+        if not events:
+            return None
+        for ev in events:
+            print(
+                f"[local-usage] stage={ev.stage} model={ev.model_id} "
+                f"in={ev.input_tokens} out={ev.output_tokens} "
+                f"cached={ev.cached_input_tokens} total={ev.total_tokens}"
+            )
+        return SandboxUsageIngestResponse(
+            circular_id=self._circular_id,
+            recorded_count=len(events),
+            duplicate_count=0,
+        )
+
 
 class _LocalGitOps(GitOpsClient):
     def __init__(self, *, workspace_dir: Path, source_repos: dict[str, Path]) -> None:
@@ -308,9 +329,16 @@ class _LocalCodingRunner(CodingRunner):
         task_markdown: str,
         *,
         timeout_seconds: float = 1800.0,
+        usage_tracker: UsageTracker | None = None,
+        stage: str = "coding_goose",
     ) -> CommandCheckResult:
         if self._mode == "box":
-            return await super().run(task_markdown, timeout_seconds=timeout_seconds)
+            return await super().run(
+                task_markdown,
+                timeout_seconds=timeout_seconds,
+                usage_tracker=usage_tracker,
+                stage=stage,
+            )
 
         task_file = await self.write_task_file(task_markdown)
         if self._mode == "goose":

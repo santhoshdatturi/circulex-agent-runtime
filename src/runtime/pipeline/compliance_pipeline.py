@@ -19,6 +19,7 @@ from runtime.infra.backend_client import BackendSandboxClient, get_backend_clien
 from runtime.infra.git_ops import GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.s3_client import download_circular, upload_report_file
+from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.checkpoints import CheckpointStore
 from runtime.pipeline.document_loader import load_circular_markdown
@@ -373,107 +374,117 @@ async def run_compliance_pipeline_impl(
     mapper = policy_mapper or PolicyMapperAgent()
     runner = coding_runner or CodingRunner()
     presenter = change_presenter or ChangePresenterAgent()
-
-    set_stage(tracker, "fetching_circular", payload.s3_object_key)
-    circular_path = await download_circular(
-        payload.s3_object_key, settings.circulars_dir
-    )
-
-    set_stage(tracker, "interpreting_circular")
-    parsed = await checkpoints.load("01_parsed_circular", ParsedCircular)
-    if parsed is None:
-        circular_md = await load_circular_markdown(circular_path)
-        parsed = await interp.run(
-            circular_id=payload.circular_id, circular_text=circular_md
-        )
-        await checkpoints.save("01_parsed_circular", parsed)
-
-    set_stage(tracker, "mapping_obligations")
-    spec = await checkpoints.load("02_implementation_spec", ImplementationSpec)
-    if spec is None:
-        mcp_servers = await backend_client.get_mcp_servers()
-        spec = await mapper.run(
-            parsed=parsed,
-            mcp_servers=mcp_servers,
-        )
-        await checkpoints.save("02_implementation_spec", spec)
-
-    branch_name = f"circulex/{payload.circular_id}"
-    set_stage(tracker, "preparing_repositories")
-    repo_dirs = await _prepare_repositories(
-        payload.repositories,
-        branch_name=branch_name,
+    async with track_pipeline_usage(
+        circular_id=payload.circular_id,
+        pipeline_phase="initial_compliance",
         backend_client=backend_client,
-        git=git,
-    )
-
-    verifications = await _run_coding_and_verification(
-        parsed=parsed,
-        spec=spec,
-        repo_dirs=repo_dirs,
-        runner=runner,
-        git=git,
-        tracker=tracker,
-    )
-    modified_repos = [
-        (full_name, repo_dirs[full_name], verifications[full_name])
-        for full_name in repo_dirs
-        if verifications[full_name].changed_files
-    ]
-    proposal_count = sum(1 for m in spec.mappings if m.parameter_proposal is not None)
-    if not modified_repos and proposal_count == 0:
-        raise RuntimeError(
-            "Coding agent completed without producing repository changes or parameter proposals."
+    ) as usage_tracker:
+        set_stage(tracker, "fetching_circular", payload.s3_object_key)
+        circular_path = await download_circular(
+            payload.s3_object_key, settings.circulars_dir
         )
 
-    modified_verifications = [ver for _, _, ver in modified_repos]
-    set_stage(tracker, "summarizing_changes")
-    if modified_verifications:
-        try:
-            presentation = await presenter.run(
+        set_stage(tracker, "interpreting_circular")
+        parsed = await checkpoints.load("01_parsed_circular", ParsedCircular)
+        if parsed is None:
+            circular_md = await load_circular_markdown(circular_path)
+            parsed = await interp.run(
                 circular_id=payload.circular_id,
-                mappings=spec.mappings,
-                verifications=modified_verifications,
+                circular_text=circular_md,
             )
-        except Exception as exc:
-            logger.warning(
-                "ChangePresenterAgent failed for %s (%s); using deterministic fallback.",
-                payload.circular_id,
-                exc,
+            await checkpoints.save("01_parsed_circular", parsed)
+            await usage_tracker.flush(backend_client)
+
+        set_stage(tracker, "mapping_obligations")
+        spec = await checkpoints.load("02_implementation_spec", ImplementationSpec)
+        if spec is None:
+            mcp_servers = await backend_client.get_mcp_servers()
+            spec = await mapper.run(
+                parsed=parsed,
+                mcp_servers=mcp_servers,
             )
-            presentation = build_fallback_change_presentation(
-                spec.mappings, modified_verifications
-            )
-    else:
-        presentation = ChangePresentationSummary(
-            overview=(
-                f"Prepared {proposal_count} Maker-Checker parameter proposal(s) "
-                "with no repository code changes required."
-            ),
-            parameter_changes=[],
+            await checkpoints.save("02_implementation_spec", spec)
+            await usage_tracker.flush(backend_client)
+
+        branch_name = f"circulex/{payload.circular_id}"
+        set_stage(tracker, "preparing_repositories")
+        repo_dirs = await _prepare_repositories(
+            payload.repositories,
+            branch_name=branch_name,
+            backend_client=backend_client,
+            git=git,
         )
 
-    pr_results: list[PullRequestResult] = []
-    if modified_repos:
-        set_stage(tracker, "pushing_and_opening_prs")
-        pr_results = await _open_pull_requests(
-            modified_repos=modified_repos,
-            repo_by_name={r.full_name: r for r in payload.repositories},
+        verifications = await _run_coding_and_verification(
+            parsed=parsed,
+            spec=spec,
+            repo_dirs=repo_dirs,
+            runner=runner,
+            git=git,
+            tracker=tracker,
+        )
+        await usage_tracker.flush(backend_client)
+        modified_repos = [
+            (full_name, repo_dirs[full_name], verifications[full_name])
+            for full_name in repo_dirs
+            if verifications[full_name].changed_files
+        ]
+        proposal_count = sum(
+            1 for m in spec.mappings if m.parameter_proposal is not None
+        )
+        if not modified_repos and proposal_count == 0:
+            raise RuntimeError(
+                "Coding agent completed without producing repository changes or parameter proposals."
+            )
+
+        modified_verifications = [ver for _, _, ver in modified_repos]
+        set_stage(tracker, "summarizing_changes")
+        if modified_verifications:
+            try:
+                presentation = await presenter.run(
+                    circular_id=payload.circular_id,
+                    mappings=spec.mappings,
+                    verifications=modified_verifications,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ChangePresenterAgent failed for %s (%s); using deterministic fallback.",
+                    payload.circular_id,
+                    exc,
+                )
+                presentation = build_fallback_change_presentation(
+                    spec.mappings, modified_verifications
+                )
+        else:
+            presentation = ChangePresentationSummary(
+                overview=(
+                    f"Prepared {proposal_count} Maker-Checker parameter proposal(s) "
+                    "with no repository code changes required."
+                ),
+                parameter_changes=[],
+            )
+
+        pr_results: list[PullRequestResult] = []
+        if modified_repos:
+            set_stage(tracker, "pushing_and_opening_prs")
+            pr_results = await _open_pull_requests(
+                modified_repos=modified_repos,
+                repo_by_name={r.full_name: r for r in payload.repositories},
+                circular_id=payload.circular_id,
+                branch_name=branch_name,
+                parsed=parsed,
+                spec=spec,
+                presentation=presentation,
+                backend_client=backend_client,
+                git=git,
+                github=github,
+            )
+        await _write_and_upload_report(
             circular_id=payload.circular_id,
-            branch_name=branch_name,
+            team_id=_extract_team_id(payload.s3_object_key),
             parsed=parsed,
             spec=spec,
             presentation=presentation,
-            backend_client=backend_client,
-            git=git,
-            github=github,
+            verifications=modified_verifications,
         )
-    await _write_and_upload_report(
-        circular_id=payload.circular_id,
-        team_id=_extract_team_id(payload.s3_object_key),
-        parsed=parsed,
-        spec=spec,
-        presentation=presentation,
-        verifications=modified_verifications,
-    )
-    return pr_results
+        return pr_results

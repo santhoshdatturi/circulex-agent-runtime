@@ -3,6 +3,7 @@ from strands.models.model import Model
 
 from runtime.agents.model_factory import build_model
 from runtime.infra.mcp_client import mcp_tools_session
+from runtime.infra.usage_tracker import UsageTracker, record_strands_usage
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import (
     ImplementationSpec,
@@ -33,6 +34,7 @@ class PolicyMapperAgent:
         *,
         parsed: ParsedCircular,
         mcp_servers: list[SandboxMcpServer],
+        usage_tracker: UsageTracker | None = None,
     ) -> ImplementationSpec:
         template = self._registry.load("policy_mapper")
         system_prompt = template.render(circular_id=parsed.circular_id)
@@ -55,6 +57,13 @@ class PolicyMapperAgent:
                 callback_handler=None,
             )
             result = await agent.invoke_async(prompt_input)
+        record_strands_usage(
+            stage="policy_mapper",
+            model=model,
+            fallback_tier=template.model_tier,
+            result=result,
+            usage_tracker=usage_tracker,
+        )
 
         output = result.structured_output
         if isinstance(output, ImplementationSpec):

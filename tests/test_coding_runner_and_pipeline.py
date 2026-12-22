@@ -363,14 +363,19 @@ async def test_coding_runner_builds_box_run_command(
     result = await runner.run("# Task")
 
     assert result.passed is True
-    assert captured["cmd"] == [
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[:7] == [
         "box",
         "run",
         "--no-banner",
         str(runner._resolve_profile_path()),
         "--",
         "run",
-        "--no-session",
+        "--name",
+    ]
+    assert cmd[7].startswith("circulex-")
+    assert cmd[8:] == [
         "--with-builtin",
         "developer",
         "-i",

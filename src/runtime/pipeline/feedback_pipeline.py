@@ -11,6 +11,7 @@ from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
 from runtime.infra.git_ops import GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
+from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import (
@@ -90,53 +91,59 @@ async def apply_pr_feedback_impl(
     git = git_ops or GitOpsClient(workspace_dir=settings.workspace_dir)
     github = pr_client or GitHubPrClient()
     runner = coding_runner or CodingRunner()
-
-    branch_name = f"circulex/{payload.circular_id}"
-    set_stage(
-        tracker,
-        "refreshing_tokens",
-        f"{payload.repository_full_name}#{payload.pr_number}",
-    )
-    token = await backend_client.get_token_for_repository(payload.repository_full_name)
-
-    repo_dir = await git.clone_or_checkout(
-        full_name=payload.repository_full_name,
-        default_branch=branch_name,
-        branch_name=branch_name,
-        token=token,
-    )
-
-    await prepare_repo_toolchain(repo_dir)
-    detected_commands = detect_default_check_commands(repo_dir)
-    verification = await _run_feedback_verification(
-        payload,
-        repo_dir=repo_dir,
-        detected_commands=detected_commands,
-        runner=runner,
-        git=git,
-        tracker=tracker,
-    )
-
-    if verification.changed_files:
+    async with track_pipeline_usage(
+        circular_id=payload.circular_id,
+        pipeline_phase="pr_feedback",
+        backend_client=backend_client,
+    ):
+        branch_name = f"circulex/{payload.circular_id}"
+        set_stage(
+            tracker,
+            "refreshing_tokens",
+            f"{payload.repository_full_name}#{payload.pr_number}",
+        )
         token = await backend_client.get_token_for_repository(
             payload.repository_full_name
         )
-        await git.commit_and_push(
-            repo_dir,
-            branch_name=branch_name,
-            message=f"fix(compliance): address PR #{payload.pr_number} review feedback",
-            token=token,
-        )
-        if verification.status == "skipped" and not verification.checks:
-            checks_summary = f"- SKIPPED: {verification.skipped_reason or 'No automated checks defined.'}"
-        else:
-            checks_summary = "\n".join(
-                f"- `{' '.join(c.command)}`: PASS ({c.duration_seconds}s)"
-                for c in verification.checks
-            )
-        await github.post_pr_comment(
+
+        repo_dir = await git.clone_or_checkout(
             full_name=payload.repository_full_name,
-            pr_number=payload.pr_number,
-            body=f"Applied review feedback and re-ran verification:\n\n{checks_summary}",
+            default_branch=branch_name,
+            branch_name=branch_name,
             token=token,
         )
+
+        await prepare_repo_toolchain(repo_dir)
+        detected_commands = detect_default_check_commands(repo_dir)
+        verification = await _run_feedback_verification(
+            payload,
+            repo_dir=repo_dir,
+            detected_commands=detected_commands,
+            runner=runner,
+            git=git,
+            tracker=tracker,
+        )
+
+        if verification.changed_files:
+            token = await backend_client.get_token_for_repository(
+                payload.repository_full_name
+            )
+            await git.commit_and_push(
+                repo_dir,
+                branch_name=branch_name,
+                message=f"fix(compliance): address PR #{payload.pr_number} review feedback",
+                token=token,
+            )
+            if verification.status == "skipped" and not verification.checks:
+                checks_summary = f"- SKIPPED: {verification.skipped_reason or 'No automated checks defined.'}"
+            else:
+                checks_summary = "\n".join(
+                    f"- `{' '.join(c.command)}`: PASS ({c.duration_seconds}s)"
+                    for c in verification.checks
+                )
+            await github.post_pr_comment(
+                full_name=payload.repository_full_name,
+                pr_number=payload.pr_number,
+                body=f"Applied review feedback and re-ran verification:\n\n{checks_summary}",
+                token=token,
+            )

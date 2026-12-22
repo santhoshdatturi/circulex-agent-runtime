@@ -4,6 +4,7 @@ from strands import Agent
 from strands.models.model import Model
 
 from runtime.agents.model_factory import build_model
+from runtime.infra.usage_tracker import UsageTracker, record_strands_usage
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ObligationMapping
 from runtime.schemas.reports import (
@@ -66,6 +67,7 @@ class ChangePresenterAgent:
         circular_id: str,
         mappings: list[ObligationMapping],
         verifications: list[VerificationResult],
+        usage_tracker: UsageTracker | None = None,
     ) -> ChangePresentationSummary:
         if not any(v.changed_files or v.diff_patch for v in verifications):
             return ChangePresentationSummary(
@@ -109,6 +111,13 @@ class ChangePresenterAgent:
             callback_handler=None,
         )
         result = await agent.invoke_async(prompt_input)
+        record_strands_usage(
+            stage="change_presenter",
+            model=model,
+            fallback_tier=template.model_tier,
+            result=result,
+            usage_tracker=usage_tracker,
+        )
         output = result.structured_output
         if not isinstance(output, ChangePresentationSummary):
             raise RuntimeError(
