@@ -1,0 +1,70 @@
+{
+  "circular_id": "eval-rbi-001",
+  "mappings": [
+    {
+      "clause_id": "3.1",
+      "bank_policy_ref": "AML-CTR-01",
+      "mcp_source": "bank_mcp__get_policy_detail",
+      "current_rule_summary": "Single cash transaction threshold is INR 100,000.",
+      "required_change": "Lower single cash transaction threshold from INR 100,000 to INR 50,000."
+    },
+    {
+      "clause_id": "3.2",
+      "bank_policy_ref": "AML-CTR-02",
+      "mcp_source": "bank_mcp__get_policy_detail",
+      "current_rule_summary": "Outbound CTR payload contains amount and reporting_required.",
+      "required_change": "Include threshold_currency='INR' and reporting_channel='FIU-IND'."
+    },
+    {
+      "clause_id": "3.3",
+      "bank_policy_ref": "KYC-101",
+      "mcp_source": "bank_mcp__get_policy_detail",
+      "current_rule_summary": "High-risk KYC refresh every 24 months with 30-day grace period.",
+      "required_change": "Tighten high-risk KYC refresh to 12 months and grace period to 15 days."
+    }
+  ],
+  "verifications": [
+    {
+      "repo_full_name": "local-bank/core-rules",
+      "passed": true,
+      "status": "passed",
+      "changed_files": ["src/core_rules/config.py"],
+      "diff_stat": " src/core_rules/config.py | 6 +++---\n 1 file changed, 3 insertions(+), 3 deletions(-)",
+      "diff_patch": "diff --git a/src/core_rules/config.py b/src/core_rules/config.py\n--- a/src/core_rules/config.py\n+++ b/src/core_rules/config.py\n@@ -1,6 +1,6 @@\n-AML_CASH_LIMIT = 100_000\n+AML_CASH_LIMIT = 50_000\n class PolicyConfig:\n-    kyc_high_risk_refresh_months: int = 24\n-    kyc_grace_period_days: int = 30\n+    kyc_high_risk_refresh_months: int = 12\n+    kyc_grace_period_days: int = 15\n"
+    },
+    {
+      "repo_full_name": "local-bank/reporting-svc",
+      "passed": true,
+      "status": "passed",
+      "changed_files": ["src/reporting_svc/formatter.py"],
+      "diff_stat": " src/reporting_svc/formatter.py | 2 ++\n 1 file changed, 2 insertions(+)",
+      "diff_patch": "diff --git a/src/reporting_svc/formatter.py b/src/reporting_svc/formatter.py\n--- a/src/reporting_svc/formatter.py\n+++ b/src/reporting_svc/formatter.py\n@@ -4,4 +4,6 @@ def build_ctr_payload(amount: int, required: bool) -> dict[str, object]:\n     return {\n         \"amount\": amount,\n         \"reporting_required\": required,\n+        \"threshold_currency\": \"INR\",\n+        \"reporting_channel\": \"FIU-IND\",\n     }\n"
+    }
+  ],
+  "expected_changes": [
+    {
+      "repository": "local-bank/core-rules",
+      "file_path": "src/core_rules/config.py",
+      "parameter_or_rule": "AML_CASH_LIMIT",
+      "previous_value": "100_000",
+      "new_value": "50_000",
+      "clause_id": "3.1"
+    },
+    {
+      "repository": "local-bank/core-rules",
+      "file_path": "src/core_rules/config.py",
+      "parameter_or_rule": "kyc_high_risk_refresh_months",
+      "previous_value": "24",
+      "new_value": "12",
+      "clause_id": "3.3"
+    },
+    {
+      "repository": "local-bank/reporting-svc",
+      "file_path": "src/reporting_svc/formatter.py",
+      "parameter_or_rule": "build_ctr_payload",
+      "previous_value": "amount, reporting_required",
+      "new_value": "threshold_currency='INR', reporting_channel='FIU-IND'",
+      "clause_id": "3.2"
+    }
+  ]
+}

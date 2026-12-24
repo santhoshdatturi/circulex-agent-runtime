@@ -1,0 +1,39 @@
+{
+  "policies": [
+    {
+      "policy_id": "SEBI-402",
+      "regulator": "SEBI",
+      "module": "treasury-fx",
+      "title": "Custodial Margin Shortfall Intimation Window",
+      "current_threshold": 15,
+      "unit": "minutes",
+      "owner_service": "ledger-api",
+      "status": "review_due",
+      "rule_summary": "Dispatch automated margin shortfall alerts within 15 minutes of end-of-day mark."
+    }
+  ],
+  "service_schemas": {
+    "ledger-api": {
+      "service": "ledger-api",
+      "tables": {
+        "margin_monitoring_jobs": [
+          {"column": "account_id", "type": "uuid"},
+          {"column": "sla_minutes", "type": "integer", "default": 15}
+        ]
+      },
+      "config_keys": ["MARGIN_ALERT_SLA_MINUTES"]
+    }
+  },
+  "control_gaps": [
+    {
+      "gap_id": "GAP-03",
+      "regulator": "SEBI",
+      "policy_id": "SEBI-402",
+      "severity": "medium",
+      "summary": "Margin intimation SLA is 15 minutes; revised circular requires 10 minutes."
+    }
+  ],
+  "maker_checker_params": {
+    "proposed_sla_minutes": 10
+  }
+}
