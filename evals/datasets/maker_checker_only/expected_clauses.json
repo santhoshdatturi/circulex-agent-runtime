@@ -1,0 +1,8 @@
+{
+  "circular_id": "SEBI/HO/MRD/2026/88",
+  "expected_regulator": "SEBI",
+  "expected_effective_date": null,
+  "expected_clause_ids": ["2.1"],
+  "required_grounding_tokens": ["10", "15"],
+  "expected_summary": "Tightens the custodial margin shortfall automated alert SLA from 15 minutes to 10 minutes after end-of-day mark-to-market calculation."
+}

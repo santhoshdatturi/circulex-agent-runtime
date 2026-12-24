@@ -1,0 +1,15 @@
+{
+  "expected_policy_refs": ["SEBI-402"],
+  "expected_parameter_proposals": [
+    {
+      "clause_id": "2.1",
+      "policy_id": "SEBI-402",
+      "current_value": "15",
+      "proposed_value": "10",
+      "unit": "minutes"
+    }
+  ],
+  "clauses_without_numeric_delta": [],
+  "expected_tools": ["list_compliance_policies", "get_policy_detail"],
+  "expected_summary": "Maps Clause 2.1 to SEBI-402 with a Maker-Checker ParameterProposal changing sla_minutes / MARGIN_ALERT_SLA_MINUTES from 15 to 10 minutes."
+}

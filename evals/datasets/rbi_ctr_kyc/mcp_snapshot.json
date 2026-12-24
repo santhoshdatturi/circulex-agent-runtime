@@ -1,0 +1,108 @@
+{
+  "policies": [
+    {
+      "policy_id": "KYC-101",
+      "regulator": "RBI",
+      "module": "retail-onboarding",
+      "title": "Periodic KYC Risk-Based Refresh Cycle",
+      "current_threshold": 24,
+      "unit": "months",
+      "owner_service": "kyc-service",
+      "status": "active",
+      "rule_summary": "High-risk customers require KYC refresh every 24 months; post-due grace period is 30 days."
+    },
+    {
+      "policy_id": "AML-CTR-01",
+      "regulator": "RBI",
+      "module": "aml-monitoring",
+      "title": "Single & Cumulative Cash Transaction Reporting Thresholds",
+      "current_threshold": 100000,
+      "monthly_cumulative_threshold": 1000000,
+      "unit": "INR",
+      "owner_service": "aml-engine",
+      "status": "active",
+      "rule_summary": "Single cash transaction threshold is INR 100,000; calendar-month cumulative CTR threshold is INR 1,000,000."
+    },
+    {
+      "policy_id": "AML-CTR-02",
+      "regulator": "RBI",
+      "module": "aml-monitoring",
+      "title": "Mandatory CTR Submission Payload Format",
+      "current_threshold": null,
+      "unit": "",
+      "owner_service": "reporting-svc",
+      "status": "active",
+      "rule_summary": "Outbound CTR payload currently includes only amount and reporting_required."
+    },
+    {
+      "policy_id": "AML-STR-03",
+      "regulator": "RBI",
+      "module": "aml-monitoring",
+      "title": "Structuring / Smurfing Rolling Lookback Window",
+      "current_threshold": 48,
+      "unit": "hours",
+      "owner_service": "aml-engine",
+      "status": "active",
+      "rule_summary": "Split-cash structuring patterns are evaluated over a 48-hour rolling lookback window."
+    }
+  ],
+  "service_schemas": {
+    "kyc-service": {
+      "service": "kyc-service",
+      "tables": {
+        "customer_kyc_profiles": [
+          {"column": "customer_id", "type": "uuid"},
+          {"column": "risk_tier", "values": ["low", "medium", "high"]},
+          {"column": "refresh_interval_months", "type": "integer", "default": 24},
+          {"column": "grace_period_days", "type": "integer", "default": 30}
+        ]
+      },
+      "config_keys": [
+        "KYC_HIGH_RISK_REFRESH_MONTHS",
+        "KYC_GRACE_PERIOD_DAYS"
+      ]
+    },
+    "aml-engine": {
+      "service": "aml-engine",
+      "tables": {
+        "aml_alert_rules": [
+          {"column": "rule_code", "type": "varchar(32)"},
+          {"column": "single_cash_limit_inr", "type": "numeric(14,2)", "default": 100000},
+          {"column": "monthly_cash_limit_inr", "type": "numeric(14,2)", "default": 1000000},
+          {"column": "structuring_window_hours", "type": "integer", "default": 48}
+        ]
+      },
+      "config_keys": [
+        "AML_CASH_LIMIT",
+        "CTR_MONTHLY_THRESHOLD_INR",
+        "STR_STRUCTURING_WINDOW_HOURS"
+      ]
+    },
+    "reporting-svc": {
+      "service": "reporting-svc",
+      "tables": {
+        "ctr_submissions": [
+          {"column": "amount", "type": "numeric(14,2)"},
+          {"column": "reporting_required", "type": "boolean"}
+        ]
+      },
+      "config_keys": [
+        "CTR_REQUIRED_PAYLOAD_FIELDS"
+      ]
+    }
+  },
+  "control_gaps": [
+    {
+      "gap_id": "GAP-01",
+      "regulator": "RBI",
+      "policy_id": "KYC-101",
+      "severity": "high",
+      "summary": "High-risk periodic refresh cycle set to 24 months; revised circular requires 12 months."
+    }
+  ],
+  "maker_checker_params": {
+    "effective_date": "2026-10-01",
+    "currency": "INR",
+    "reporting_channel": "FIU-IND"
+  }
+}

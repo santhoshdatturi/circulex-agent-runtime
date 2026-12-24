@@ -1,0 +1,15 @@
+{
+  "circular_id": "eval-feedback-001",
+  "team_id": "eval-team",
+  "repository_full_name": "local-bank/reporting-svc",
+  "pr_number": 7,
+  "feedback": "Please also include 'reporting_channel': 'FIU-IND' in build_ctr_payload and update test_build_ctr_payload to assert both threshold_currency and reporting_channel.",
+  "expected_modified_files": [
+    "src/reporting_svc/formatter.py",
+    "tests/test_formatter.py"
+  ],
+  "expected_diff_tokens": [
+    "reporting_channel",
+    "FIU-IND"
+  ]
+}

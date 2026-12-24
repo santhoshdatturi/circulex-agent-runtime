@@ -1,0 +1,24 @@
+{
+  "circular_id": "RBI/2026-27/LARGE-CHUNK-01",
+  "title": "Consolidated Master Direction on Digital Lending & UPI Cool-Off Caps",
+  "regulator": "RBI",
+  "filler_paragraph": "Regulated entities shall maintain complete audit trails, board-approved risk governance documentation, periodic internal audit review schedules, and reconciliation records across core banking ledgers in accordance with supervisory expectations.",
+  "filler_repeat": 130,
+  "sections": [
+    {
+      "heading": "# Section 1: New Payee Cool-Off Transaction Cap",
+      "clause_text": "#### Clause 1.1: UPI Cool-Off Cap\nFor newly added beneficiaries on UPI, regulated entities shall reduce the initial 24-hour outward transfer cap from INR 50,000 to **INR 25,000** effective from `2026-11-01`."
+    },
+    {
+      "heading": "# Section 2: Digital Lending Key Fact Statement",
+      "clause_text": "#### Clause 4.2: Cooling-Off Period Disclosure\nBorrowers must be provided a minimum **3 days** look-up / cooling-off period without prepayment penalty."
+    },
+    {
+      "heading": "# Section 3: Grievance Redressal Escalation SLA",
+      "clause_text": "#### Clause 7.5: Escalation Turnaround\nUnresolved digital payment disputes must be escalated to the Principal Nodal Officer within **48 hours** of customer filing."
+    }
+  ],
+  "expected_clause_ids": ["1.1", "4.2", "7.5"],
+  "required_grounding_tokens": ["25,000", "3", "48"],
+  "expected_effective_date": "2026-11-01"
+}

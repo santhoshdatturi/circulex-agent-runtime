@@ -1,0 +1,51 @@
+{
+  "expected_policy_refs": ["AML-CTR-01", "AML-CTR-02", "KYC-101", "AML-STR-03"],
+  "expected_parameter_proposals": [
+    {
+      "any_of": [
+        {
+          "clause_id": "3.1",
+          "policy_id": "AML-CTR-01",
+          "current_value": "100000",
+          "proposed_value": "50000",
+          "unit": "INR"
+        },
+        {
+          "clause_id": "3.1",
+          "policy_id": "AML-CTR-01",
+          "current_value": "1000000",
+          "proposed_value": "500000",
+          "unit": "INR"
+        }
+      ]
+    },
+    {
+      "any_of": [
+        {
+          "clause_id": "3.3",
+          "policy_id": "KYC-101",
+          "current_value": "24",
+          "proposed_value": "12",
+          "unit": "months"
+        },
+        {
+          "clause_id": "3.3",
+          "policy_id": "KYC-101",
+          "current_value": "30",
+          "proposed_value": "15",
+          "unit": "days"
+        }
+      ]
+    },
+    {
+      "clause_id": "3.4",
+      "policy_id": "AML-STR-03",
+      "current_value": "48",
+      "proposed_value": "24",
+      "unit": "hours"
+    }
+  ],
+  "clauses_without_numeric_delta": ["3.2"],
+  "expected_tools": ["list_compliance_policies", "get_policy_detail", "inspect_service_schema"],
+  "expected_summary": "Maps clauses 3.1-3.4 to AML-CTR-01, AML-CTR-02, KYC-101, and AML-STR-03 with parameter deltas for configurable thresholds/intervals and schema payload requirements without referencing repository file paths or tests."
+}
