@@ -7,8 +7,10 @@ from runtime.schemas import (
     ApplyPrFeedbackInput,
     PullRequestResult,
     RepoTaskSpec,
+    RepoVerificationVerdict,
     RunCompliancePipelineInput,
     TargetRepositorySpec,
+    VerificationVerdictReport,
 )
 
 
@@ -22,6 +24,38 @@ def test_settings_singleton_resolves_paths_and_validates_required(
     assert settings.state_dir == tmp_path / "state" / "circ-123"
     assert settings.reports_dir == tmp_path / "reports" / "circ-123"
     assert settings.workspace_dir == tmp_path / "workspace"
+    assert (
+        settings.global_verify_task_file
+        == tmp_path / "workspace" / ".circulex" / "verify_task.md"
+    )
+    assert (
+        settings.global_verification_verdict_file
+        == tmp_path / "workspace" / ".circulex" / "verification_verdict.json"
+    )
+    assert settings.global_prs_dir == tmp_path / "workspace" / ".circulex" / "prs"
+    assert (
+        settings.pr_markdown_file("bank-org/core-rules")
+        == tmp_path / "workspace" / ".circulex" / "prs" / "core-rules" / "PR.md"
+    )
+    assert (
+        settings.pr_comment_markdown_file("bank-org/core-rules")
+        == tmp_path / "workspace" / ".circulex" / "prs" / "core-rules" / "PR_COMMENT.md"
+    )
+
+    verdict = VerificationVerdictReport(
+        passed=False,
+        summary="Missing boundary check.",
+        repos=[
+            RepoVerificationVerdict(
+                repo_full_name="bank-org/core-rules",
+                passed=False,
+                issues=["Removed test_limit assertion"],
+                tampered_or_missing_tests=True,
+            )
+        ],
+        feedback_for_coding_agent="Restore test_limit assertion.",
+    )
+    assert verdict.repos[0].tampered_or_missing_tests is True
 
     empty_settings = Settings(CIRCULAR_ID="")
     with pytest.raises(RuntimeError, match="CIRCULAR_ID"):

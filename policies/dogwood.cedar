@@ -30,6 +30,13 @@ when {
     context.input.path like "/tmp/*"
 };
 
+@id("deny_repo_git_write")
+forbid (principal, action in [Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when {
+    context.input.path like "/opt/circulex/workspace/*/.git" ||
+    context.input.path like "/opt/circulex/workspace/*/.git/*"
+};
+
 @id("deny_outer_secrets")
 forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
 when {

@@ -5,12 +5,9 @@ import re
 from pathlib import Path
 
 from runtime.config import settings
-from runtime.schemas.compliance import ParsedCircular
-from runtime.schemas.reports import (
-    ChangePresentationSummary,
-    CommitMessage,
-    VerificationResult,
-)
+from runtime.infra.git_ops import lookup_by_repo_name
+from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
+from runtime.schemas.reports import CommitMessage, VerificationResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
 logger = logging.getLogger(__name__)
@@ -151,22 +148,10 @@ def _lookup_repo_commit_message(
     *,
     allow_default: bool,
 ) -> CommitMessage | None:
-    if repo_full_name in messages:
-        return messages[repo_full_name]
-
-    repo_dir_name = repo_full_name.rsplit("/", maxsplit=1)[-1]
-    if repo_dir_name in messages:
-        return messages[repo_dir_name]
-
-    repo_dir_lower = repo_dir_name.lower()
-    for key, msg in messages.items():
-        if key == _DEFAULT_KEY:
-            continue
-        cleaned_key = key.strip().strip("./").rstrip("/")
-        key_leaf = cleaned_key.rsplit("/", maxsplit=1)[-1].lower()
-        if cleaned_key.lower() == repo_full_name.lower() or key_leaf == repo_dir_lower:
-            return msg
-
+    repo_entries = {k: v for k, v in messages.items() if k != _DEFAULT_KEY}
+    matched = lookup_by_repo_name(repo_entries, repo_full_name)
+    if matched is not None:
+        return matched
     if allow_default and _DEFAULT_KEY in messages:
         return messages[_DEFAULT_KEY]
     return None
@@ -186,22 +171,13 @@ def build_compliance_fallback_commit_message(
     circular_id: str,
     parsed: ParsedCircular,
     verification: VerificationResult,
-    presentation: ChangePresentationSummary | None = None,
+    spec: ImplementationSpec | None = None,
 ) -> CommitMessage:
-    """Build a Conventional Commit fallback from presentation/diff metadata."""
-    repo_changes = []
-    if presentation is not None:
-        repo_changes = [
-            c
-            for c in presentation.parameter_changes
-            if c.repository == verification.repo_full_name
-        ] or list(presentation.parameter_changes)
-
-    if repo_changes:
+    """Build a Conventional Commit fallback from parsed circular, spec, and diff metadata."""
+    mappings = spec.mappings if spec is not None else []
+    if mappings:
         names = ", ".join(
-            dict.fromkeys(
-                c.parameter_or_rule for c in repo_changes[:2] if c.parameter_or_rule
-            )
+            dict.fromkeys(m.bank_policy_ref for m in mappings[:2] if m.bank_policy_ref)
         )
         raw_subject = (
             f"feat(compliance): update {names} for {circular_id}"
@@ -220,22 +196,16 @@ def build_compliance_fallback_commit_message(
     )
 
     body_parts: list[str] = []
-    overview = (
-        presentation.overview.strip()
-        if presentation is not None and presentation.overview.strip()
-        else (parsed.summary.strip() or parsed.title.strip())
-    )
+    overview = parsed.summary.strip() or parsed.title.strip()
     if overview:
         body_parts.append(overview)
 
-    if repo_changes:
-        bullets = []
-        for change in repo_changes[:8]:
-            clause_tag = f" (Clause {change.clause_id})" if change.clause_id else ""
-            bullets.append(
-                f"- {change.parameter_or_rule} in {change.file_path}: "
-                f"{change.previous_value} -> {change.new_value}{clause_tag}"
-            )
+    if mappings:
+        bullets = [
+            f"- {m.bank_policy_ref} (Clause {m.clause_id}): "
+            f"{m.current_rule_summary} -> {m.required_change}"
+            for m in mappings[:8]
+        ]
         body_parts.append("\n".join(bullets))
 
     meta_lines = [
@@ -293,7 +263,7 @@ def resolve_compliance_commit_message(
     circular_id: str,
     parsed: ParsedCircular,
     verification: VerificationResult,
-    presentation: ChangePresentationSummary | None = None,
+    spec: ImplementationSpec | None = None,
 ) -> CommitMessage:
     """Resolve coding-agent commit message for a repo with structured fallback."""
     agent_msg = _lookup_repo_commit_message(
@@ -303,7 +273,7 @@ def resolve_compliance_commit_message(
         circular_id=circular_id,
         parsed=parsed,
         verification=verification,
-        presentation=presentation,
+        spec=spec,
     )
     return _merge_agent_and_fallback(agent_msg, fallback)
 

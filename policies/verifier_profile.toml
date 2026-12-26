@@ -1,0 +1,50 @@
+packs = ["@box/base", "@box/git", "@box/uv", "@box/npm", "@box/node", "@box/rg"]
+policies = ["verifier_dogwood.cedar"]
+
+[profile]
+name = "circulex-goose-verifier"
+
+[project]
+access = "read"
+
+[banner]
+enabled = false
+
+[filesystem]
+deny = [
+    { path = "/opt/circulex/sandbox.env", optional = true },
+    { path = "/opt/circulex/state", optional = true },
+    { path = "/opt/circulex/circulars", optional = true },
+    { path = "${{ home }}/.ssh", optional = true },
+    { path = "${{ home }}/.aws", optional = true },
+]
+
+[agent]
+command = ["${{ home }}/.local/bin/goose"]
+
+[agent.filesystem]
+read = [
+    { path = "${{ home }}/.local", optional = true },
+    { path = "${{ home }}/.cache", optional = true },
+]
+write = [
+    { path = "${{ home }}/.cache", optional = true },
+]
+exec = [
+    { path = "${{ home }}/.local/bin", optional = true },
+    { path = "${{ home }}/.local/share/mise", optional = true },
+    { path = "${{ home }}/.local/share/uv", optional = true },
+]
+
+[agent.env]
+PATH = { from = "env:PATH" }
+GOOSE_PROVIDER = { from = "env:GOOSE_PROVIDER" }
+GOOSE_MODEL = { from = "env:GOOSE_MODEL" }
+GOOSE_MODE = { from = "env:GOOSE_MODE" }
+GOOSE_DISABLE_KEYRING = { from = "env:GOOSE_DISABLE_KEYRING" }
+GOOSE_PATH_ROOT = { from = "env:GOOSE_PATH_ROOT" }
+OPENAI_BASE_URL = { from = "env:OPENAI_BASE_URL" }
+OPENAI_HOST = { from = "env:OPENAI_HOST" }
+OPENAI_BASE_PATH = { from = "env:OPENAI_BASE_PATH" }
+OPENAI_API_KEY = { from = "env:OPENAI_API_KEY" }
+GOOGLE_API_KEY = { from = "env:GOOGLE_API_KEY" }

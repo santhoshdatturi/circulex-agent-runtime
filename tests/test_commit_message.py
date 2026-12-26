@@ -11,13 +11,13 @@ from runtime.pipeline.commit_message import (
     resolve_compliance_commit_message,
     resolve_feedback_commit_message,
 )
-from runtime.schemas.compliance import ParsedCircular, RegulatoryClause
-from runtime.schemas.reports import (
-    ChangePresentationSummary,
-    CommitMessage,
-    ObservedParameterChange,
-    VerificationResult,
+from runtime.schemas.compliance import (
+    ImplementationSpec,
+    ObligationMapping,
+    ParsedCircular,
+    RegulatoryClause,
 )
+from runtime.schemas.reports import CommitMessage, VerificationResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
 
@@ -101,16 +101,14 @@ def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None
         status="passed",
         changed_files=["rules/limits.py", "tests/test_limits.py"],
     )
-    presentation = ChangePresentationSummary(
-        overview="Lowered TXN_LIMIT from 100,000 to 50,000 in core-rules.",
-        parameter_changes=[
-            ObservedParameterChange(
-                repository="bank-org/core-rules",
-                file_path="rules/limits.py",
-                parameter_or_rule="TXN_LIMIT",
-                previous_value="100_000",
-                new_value="50_000",
+    spec = ImplementationSpec(
+        circular_id="circ-123",
+        mappings=[
+            ObligationMapping(
                 clause_id="3.1",
+                bank_policy_ref="TXN_LIMIT",
+                current_rule_summary="100_000",
+                required_change="50_000",
             )
         ],
     )
@@ -128,13 +126,13 @@ def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None
         circular_id="circ-123",
         parsed=parsed,
         verification=verification,
-        presentation=presentation,
+        spec=spec,
     )
     assert resolved_from_agent.subject == "feat(limits): lower TXN_LIMIT to 50,000"
-    assert "TXN_LIMIT in rules/limits.py: 100_000 -> 50_000" in resolved_from_agent.body
+    assert "TXN_LIMIT (Clause 3.1): 100_000 -> 50_000" in resolved_from_agent.body
     assert "Circular: circ-123" in resolved_from_agent.body
 
-    # 2. Missing agent message falls back to presentation-derived Conventional Commit + body
+    # 2. Missing agent message falls back to spec-derived Conventional Commit + body
     fallback = resolve_compliance_commit_message(
         messages={},
         repo_full_name="bank-org/core-rules",
@@ -142,11 +140,11 @@ def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None
         circular_id="circ-123",
         parsed=parsed,
         verification=verification,
-        presentation=presentation,
+        spec=spec,
     )
     assert fallback.subject.startswith("feat(compliance): ")
     assert "TXN_LIMIT" in fallback.subject
-    assert "Lowered TXN_LIMIT from 100,000 to 50,000" in fallback.body
+    assert "Lower cash reporting threshold to 50,000 INR." in fallback.body
     assert "Files: rules/limits.py, tests/test_limits.py" in fallback.body
 
 

@@ -72,6 +72,26 @@ class Settings(BaseSettings):
     def global_commit_messages_file(self) -> Path:
         return self.workspace_dir / ".circulex" / "commit_messages.json"
 
+    @property
+    def global_verify_task_file(self) -> Path:
+        return self.workspace_dir / ".circulex" / "verify_task.md"
+
+    @property
+    def global_verification_verdict_file(self) -> Path:
+        return self.workspace_dir / ".circulex" / "verification_verdict.json"
+
+    @property
+    def global_prs_dir(self) -> Path:
+        return self.workspace_dir / ".circulex" / "prs"
+
+    def pr_markdown_file(self, repo_full_name: str) -> Path:
+        repo_name = repo_full_name.rsplit("/", maxsplit=1)[-1]
+        return self.global_prs_dir / repo_name / "PR.md"
+
+    def pr_comment_markdown_file(self, repo_full_name: str) -> Path:
+        repo_name = repo_full_name.rsplit("/", maxsplit=1)[-1]
+        return self.global_prs_dir / repo_name / "PR_COMMENT.md"
+
     def resolve_ai_gateway_config(self) -> tuple[str, str]:
         """Return `(gateway_url, api_key)` or raise if either is unset."""
         gateway_url = self.AI_GATEWAY_URL.strip().rstrip("/")

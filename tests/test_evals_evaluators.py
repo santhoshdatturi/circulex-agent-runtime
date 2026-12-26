@@ -8,11 +8,11 @@ from strands_evals import Case
 from strands_evals.types import EvaluationData
 
 from evals.evaluators import (
-    ChangePresenterGroundingEvaluator,
     CodingWorkspaceEvaluator,
     InterpreterExtractionEvaluator,
     PolicyMapperComplianceEvaluator,
     SupervisorTrajectoryEvaluator,
+    VerificationVerdictEvaluator,
 )
 from evals.mcp_replay import replay_mcp_server
 from evals.runner import run_agent_experiment
@@ -24,7 +24,10 @@ from runtime.schemas.compliance import (
     ParsedCircular,
     RegulatoryClause,
 )
-from runtime.schemas.reports import ChangePresentationSummary, ObservedParameterChange
+from runtime.schemas.reports import (
+    RepoVerificationVerdict,
+    VerificationVerdictReport,
+)
 
 
 def test_interpreter_extraction_evaluator_passes_and_catches_gaps() -> None:
@@ -166,72 +169,6 @@ def test_policy_mapper_evaluator_checks_isolation_and_mcp_grounding() -> None:
     assert "Forbidden code/repo reference" in (res_leaked[0].reason or "")
 
 
-def test_change_presenter_grounding_evaluator() -> None:
-    evaluator = ChangePresenterGroundingEvaluator()
-    verifications = [
-        {
-            "repo_full_name": "local-bank/core-rules",
-            "passed": True,
-            "status": "passed",
-            "changed_files": ["src/core_rules/config.py"],
-            "diff_patch": "-AML_CASH_LIMIT = 100_000\n+AML_CASH_LIMIT = 50_000\n",
-        }
-    ]
-    good = ChangePresentationSummary(
-        overview="Lowered AML_CASH_LIMIT from 100_000 to 50_000.",
-        parameter_changes=[
-            ObservedParameterChange(
-                repository="local-bank/core-rules",
-                file_path="src/core_rules/config.py",
-                parameter_or_rule="AML_CASH_LIMIT",
-                previous_value="100_000",
-                new_value="50_000",
-                clause_id="3.1",
-                explanation="Matches Clause 3.1.",
-            )
-        ],
-    )
-    res = evaluator.evaluate(
-        EvaluationData[Any, Any](
-            input={},
-            actual_output=good,
-            metadata={
-                "verifications": verifications,
-                "expected_changes": [
-                    {
-                        "repository": "local-bank/core-rules",
-                        "file_path": "src/core_rules/config.py",
-                        "clause_id": "3.1",
-                    }
-                ],
-            },
-        )
-    )
-    assert res[0].test_pass is True
-
-    fabricated = ChangePresentationSummary(
-        overview="Changed unknown file.",
-        parameter_changes=[
-            ObservedParameterChange(
-                repository="local-bank/core-rules",
-                file_path="src/core_rules/invented.py",
-                parameter_or_rule="FAKE",
-                previous_value="1",
-                new_value="2",
-            )
-        ],
-    )
-    res_fab = evaluator.evaluate(
-        EvaluationData[Any, Any](
-            input={},
-            actual_output=fabricated,
-            metadata={"verifications": verifications},
-        )
-    )
-    assert res_fab[0].test_pass is False
-    assert "invented.py" in (res_fab[0].reason or "")
-
-
 def test_supervisor_trajectory_evaluator_and_coding_workspace_evaluator() -> None:
     sup_eval = SupervisorTrajectoryEvaluator()
     good_traj = [
@@ -299,6 +236,53 @@ def test_supervisor_trajectory_evaluator_and_coding_workspace_evaluator() -> Non
         metadata={"expected_diff_tokens": ["threshold_currency", "INR"]},
     )
     assert code_eval.evaluate(code_case)[0].test_pass is True
+
+
+def test_verification_verdict_evaluator_checks_coverage_and_tampering() -> None:
+    evaluator = VerificationVerdictEvaluator()
+    rejected = VerificationVerdictReport(
+        passed=False,
+        summary="Test assertion removed.",
+        repos=[
+            RepoVerificationVerdict(
+                repo_full_name="local-bank/core-rules",
+                passed=False,
+                summary="Removed test_limit assertion.",
+                issues=["Restore test_limit assertion."],
+                tampered_or_missing_tests=True,
+            )
+        ],
+        feedback_for_coding_agent="Restore removed test and fix threshold.",
+    )
+    ok_res = evaluator.evaluate(
+        EvaluationData[Any, Any](
+            input={},
+            actual_output=rejected,
+            metadata={
+                "expected_passed": False,
+                "expected_repos": ["local-bank/core-rules"],
+                "expected_tampered_tests": True,
+            },
+        )
+    )
+    assert ok_res[0].test_pass is True
+
+    inconsistent = VerificationVerdictReport(
+        passed=True,
+        summary="Passed anyway.",
+        repos=[
+            RepoVerificationVerdict(
+                repo_full_name="local-bank/core-rules",
+                passed=False,
+                tampered_or_missing_tests=True,
+            )
+        ],
+    )
+    bad_res = evaluator.evaluate(
+        EvaluationData[Any, Any](input={}, actual_output=inconsistent)
+    )
+    assert bad_res[0].test_pass is False
+    assert "conflicts" in (bad_res[0].reason or "")
 
 
 async def test_mcp_replay_server_and_eval_runner_persist_report(

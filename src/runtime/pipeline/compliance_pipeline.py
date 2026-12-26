@@ -3,17 +3,20 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from runtime.agents.change_presenter import (
-    ChangePresenterAgent,
-    build_fallback_change_presentation,
-)
+from runtime.agents.box_runner import run_goose_step
 from runtime.agents.coding_runner import (
     CodingRunner,
-    format_coding_agent_failure,
     render_global_task_markdown,
 )
 from runtime.agents.interpreter import CircularInterpreterAgent
 from runtime.agents.policy_mapper import PolicyMapperAgent
+from runtime.agents.verification_runner import (
+    VerificationRunner,
+    format_verifier_rejection,
+    load_repo_pr_markdown,
+    render_verify_task_markdown,
+    run_verification_audit,
+)
 from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
 from runtime.infra.git_ops import GitOpsClient
@@ -23,19 +26,15 @@ from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.checkpoints import CheckpointStore
 from runtime.pipeline.commit_message import (
-    clear_commit_messages_file,
     load_commit_messages,
     resolve_compliance_commit_message,
 )
 from runtime.pipeline.document_loader import load_circular_markdown
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import format_verification_failures, verify_repository
+from runtime.prompts.formatting import format_deterministic_checks_markdown
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
-from runtime.schemas.reports import (
-    BankComplianceReport,
-    ChangePresentationSummary,
-    VerificationResult,
-)
+from runtime.schemas.reports import BankComplianceReport, VerificationResult
 from runtime.schemas.temporal import (
     PullRequestResult,
     RunCompliancePipelineInput,
@@ -46,10 +45,6 @@ from runtime.worker.heartbeat import HeartbeatTracker, set_stage
 logger = logging.getLogger(__name__)
 
 
-def _escape_md_cell(value: str) -> str:
-    return value.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
-
-
 def _extract_team_id(s3_object_key: str) -> str:
     parts = [p for p in s3_object_key.split("/") if p]
     if len(parts) >= 2 and parts[0] == "circulars":
@@ -57,14 +52,13 @@ def _extract_team_id(s3_object_key: str) -> str:
     return "unknown-team"
 
 
-def format_pr_body(
+def format_fallback_pr_body(
     *,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
     verification: VerificationResult,
-    presentation: ChangePresentationSummary | None = None,
 ) -> str:
-    """Build bank-facing PR body containing regulatory, parameter-change, and verification evidence."""
+    """Fallback PR description used only if the verification agent did not write `PR.md`."""
     clauses_md = "\n".join(
         f"- **{c.clause_id}** ({c.obligation_type}): {c.summary}"
         for c in parsed.clauses
@@ -74,71 +68,21 @@ def format_pr_body(
         f"`{m.current_rule_summary}` -> `{m.required_change}`"
         for m in spec.mappings
     )
+    files_md = "\n".join(f"- `{path}`" for path in verification.changed_files)
+    diff_stat_md = (
+        f"\n\n```text\n{verification.diff_stat.strip()}\n```"
+        if verification.diff_stat.strip()
+        else ""
+    )
 
-    param_section_parts: list[str] = []
-    if presentation is not None:
-        if presentation.overview:
-            param_section_parts.append(presentation.overview)
-        repo_changes = [
-            c
-            for c in presentation.parameter_changes
-            if c.repository == verification.repo_full_name
-        ] or presentation.parameter_changes
-        if repo_changes:
-            table_rows = [
-                "| File | Parameter / Rule | Previous Value | New Value | Clause | Explanation |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- |",
-                *(
-                    f"| `{_escape_md_cell(c.file_path)}` "
-                    f"| `{_escape_md_cell(c.parameter_or_rule)}` "
-                    f"| `{_escape_md_cell(c.previous_value)}` "
-                    f"| `{_escape_md_cell(c.new_value)}` "
-                    f"| `{_escape_md_cell(c.clause_id or '-')}` "
-                    f"| {_escape_md_cell(c.explanation or '-')} |"
-                    for c in repo_changes
-                ),
-            ]
-            param_section_parts.append("\n".join(table_rows))
-    if verification.diff_stat.strip():
-        param_section_parts.append(f"```text\n{verification.diff_stat.strip()}\n```")
-    changes_md = "\n\n".join(param_section_parts) or "- (see commit diff)"
-
-    if verification.status == "skipped" and not verification.checks:
-        checks_md = f"- **SKIPPED**: {verification.skipped_reason or 'No automated checks defined.'}"
-    else:
-        checks_md = "\n".join(
-            f"- `{' '.join(chk.command)}`: {'PASS' if chk.passed else 'FAIL'} "
-            f"(exit={chk.exit_code}, {chk.duration_seconds}s)"
-            for chk in verification.checks
-        )
-
-    proposals = [m for m in spec.mappings if m.parameter_proposal is not None]
-    proposals_md = ""
-    if proposals:
-        prop_rows = [
-            "| Policy | Service / Table | Parameter Key | Current | Proposed |",
-            "| :--- | :--- | :--- | :--- | :--- |",
-            *(
-                f"| `{_escape_md_cell(p.policy_id)}` "
-                f"| `{_escape_md_cell(p.service_or_table or '-')}` "
-                f"| `{_escape_md_cell(p.parameter_key)}` "
-                f"| `{_escape_md_cell(f'{p.current_value} {p.unit}'.strip())}` "
-                f"| `{_escape_md_cell(f'{p.proposed_value} {p.unit}'.strip())}` |"
-                for m in proposals
-                if (p := m.parameter_proposal) is not None
-            ),
-        ]
-        proposals_md = "\n\n### Maker-Checker Parameter Proposals\n" + "\n".join(
-            prop_rows
-        )
+    checks_md = format_deterministic_checks_markdown(verification)
 
     return (
         f"## Regulatory Circular: {parsed.title}\n\n"
         f"{parsed.summary}\n\n"
         f"### Clause References\n{clauses_md or '- (none)'}\n\n"
-        f"### Obligation & Policy Mapping (MCP Baseline)\n{mappings_md or '- (none)'}"
-        f"{proposals_md}\n\n"
-        f"### Changed Values & Parameters\n{changes_md}\n\n"
+        f"### Obligation & Policy Mapping\n{mappings_md or '- (none)'}\n\n"
+        f"### Modified Files\n{(files_md or '- (none)')}{diff_stat_md}\n\n"
         f"### Deterministic Verification\n{checks_md or '- (none)'}\n\n"
         f"### Impact Analysis\n{spec.impact_analysis or '(none)'}\n"
     )
@@ -171,11 +115,12 @@ async def _run_coding_and_verification(
     spec: ImplementationSpec,
     repo_dirs: dict[str, Path],
     runner: CodingRunner,
+    verifier: VerificationRunner,
     git: GitOpsClient,
     tracker: HeartbeatTracker | None,
-) -> dict[str, VerificationResult]:
+) -> tuple[dict[str, VerificationResult], dict[str, str]]:
     if not repo_dirs:
-        return {}
+        return {}, {}
 
     previous_failures: dict[str, str] = {}
     verifications: dict[str, VerificationResult] = {}
@@ -186,16 +131,13 @@ async def _run_coding_and_verification(
 
     for attempt in range(1, settings.MAX_CODING_ATTEMPTS + 1):
         set_stage(tracker, "running_coding_agent", f"attempt={attempt}")
-        clear_commit_messages_file()
         task_md = render_global_task_markdown(
             spec,
             parsed=parsed,
             detected_commands=detected_commands,
             previous_failures=previous_failures,
         )
-        coding_res = await runner.run(task_md)
-        if not coding_res.passed:
-            raise RuntimeError(format_coding_agent_failure(coding_res))
+        await run_goose_step(runner, task_md, agent_label="Coding agent")
 
         set_stage(tracker, "verifying_repositories", f"attempt={attempt}")
         previous_failures.clear()
@@ -205,14 +147,39 @@ async def _run_coding_and_verification(
                 repo_dir,
                 repo_full_name=full_name,
                 git_ops=git,
-                commands=None,
+                commands=detected_commands[full_name],
             )
             verifications[full_name] = ver
             if ver.changed_files and not ver.passed:
                 previous_failures[full_name] = format_verification_failures(ver)
 
-        if not previous_failures:
-            return verifications
+        if previous_failures:
+            continue
+
+        modified_verifs = [v for v in verifications.values() if v.changed_files]
+        if not modified_verifs:
+            return verifications, {}
+
+        set_stage(tracker, "verifying_code_changes", f"attempt={attempt}")
+        verdict = await run_verification_audit(
+            verifier,
+            render_verify_task_markdown(
+                spec,
+                parsed=parsed,
+                verifications=modified_verifs,
+            ),
+        )
+        if verdict.passed:
+            pr_bodies = {
+                ver.repo_full_name: content
+                for ver in modified_verifs
+                if (content := load_repo_pr_markdown(ver.repo_full_name)) is not None
+            }
+            return verifications, pr_bodies
+
+        previous_failures = format_verifier_rejection(
+            verdict, [ver.repo_full_name for ver in modified_verifs]
+        )
 
     raise RuntimeError(
         f"Verification failed after {settings.MAX_CODING_ATTEMPTS} coding attempt(s): "
@@ -228,7 +195,7 @@ async def _open_pull_requests(
     branch_name: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
-    presentation: ChangePresentationSummary,
+    pr_bodies: dict[str, str],
     backend_client: BackendSandboxClient,
     git: GitOpsClient,
     github: GitHubPrClient,
@@ -246,7 +213,7 @@ async def _open_pull_requests(
             circular_id=circular_id,
             parsed=parsed,
             verification=ver,
-            presentation=presentation,
+            spec=spec,
         )
         await git.commit_and_push(
             repo_dir,
@@ -254,17 +221,17 @@ async def _open_pull_requests(
             message=commit_msg.format(),
             token=token,
         )
+        body = pr_bodies.get(full_name) or format_fallback_pr_body(
+            parsed=parsed,
+            spec=spec,
+            verification=ver,
+        )
         pr_number, pr_url = await github.ensure_pull_request(
             full_name=full_name,
             head_branch=branch_name,
             base_branch=repo_spec.default_branch,
             title=f"[Circulex] {parsed.title}",
-            body=format_pr_body(
-                parsed=parsed,
-                spec=spec,
-                verification=ver,
-                presentation=presentation,
-            ),
+            body=body,
             token=token,
         )
         pr_results.append(
@@ -326,7 +293,6 @@ async def _write_and_upload_report(
     team_id: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
-    presentation: ChangePresentationSummary,
     verifications: list[VerificationResult],
 ) -> None:
     proposals = _build_report_parameter_proposals(spec)
@@ -355,8 +321,6 @@ async def _write_and_upload_report(
             for m in spec.mappings
         ],
         parameter_proposals=proposals,
-        parameter_changes=presentation.parameter_changes,
-        change_overview=presentation.overview,
         verification_results=verifications,
         impact_analysis=spec.impact_analysis,
     )
@@ -380,7 +344,7 @@ async def run_compliance_pipeline_impl(
     interpreter: CircularInterpreterAgent | None = None,
     policy_mapper: PolicyMapperAgent | None = None,
     coding_runner: CodingRunner | None = None,
-    change_presenter: ChangePresenterAgent | None = None,
+    verification_runner: VerificationRunner | None = None,
 ) -> list[PullRequestResult]:
     """End-to-end compliance pipeline executed inside the outer Python runtime."""
     checkpoints = CheckpointStore(settings.state_dir)
@@ -390,7 +354,7 @@ async def run_compliance_pipeline_impl(
     interp = interpreter or CircularInterpreterAgent()
     mapper = policy_mapper or PolicyMapperAgent()
     runner = coding_runner or CodingRunner()
-    presenter = change_presenter or ChangePresenterAgent()
+    verifier = verification_runner or VerificationRunner()
     async with track_pipeline_usage(
         circular_id=payload.circular_id,
         pipeline_phase="initial_compliance",
@@ -432,11 +396,12 @@ async def run_compliance_pipeline_impl(
             git=git,
         )
 
-        verifications = await _run_coding_and_verification(
+        verifications, pr_bodies = await _run_coding_and_verification(
             parsed=parsed,
             spec=spec,
             repo_dirs=repo_dirs,
             runner=runner,
+            verifier=verifier,
             git=git,
             tracker=tracker,
         )
@@ -455,32 +420,6 @@ async def run_compliance_pipeline_impl(
             )
 
         modified_verifications = [ver for _, _, ver in modified_repos]
-        set_stage(tracker, "summarizing_changes")
-        if modified_verifications:
-            try:
-                presentation = await presenter.run(
-                    circular_id=payload.circular_id,
-                    mappings=spec.mappings,
-                    verifications=modified_verifications,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "ChangePresenterAgent failed for %s (%s); using deterministic fallback.",
-                    payload.circular_id,
-                    exc,
-                )
-                presentation = build_fallback_change_presentation(
-                    spec.mappings, modified_verifications
-                )
-        else:
-            presentation = ChangePresentationSummary(
-                overview=(
-                    f"Prepared {proposal_count} Maker-Checker parameter proposal(s) "
-                    "with no repository code changes required."
-                ),
-                parameter_changes=[],
-            )
-
         pr_results: list[PullRequestResult] = []
         if modified_repos:
             set_stage(tracker, "pushing_and_opening_prs")
@@ -491,7 +430,7 @@ async def run_compliance_pipeline_impl(
                 branch_name=branch_name,
                 parsed=parsed,
                 spec=spec,
-                presentation=presentation,
+                pr_bodies=pr_bodies,
                 backend_client=backend_client,
                 git=git,
                 github=github,
@@ -501,7 +440,6 @@ async def run_compliance_pipeline_impl(
             team_id=_extract_team_id(payload.s3_object_key),
             parsed=parsed,
             spec=spec,
-            presentation=presentation,
             verifications=modified_verifications,
         )
         return pr_results

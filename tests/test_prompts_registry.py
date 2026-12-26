@@ -35,9 +35,43 @@ def test_prompt_registry_loads_and_renders_v1_templates() -> None:
     )
     assert "PolicyMappingSpec" in mapper_prompt
 
-    change_presenter = registry.load("change_presenter")
-    presenter_prompt = change_presenter.render(circular_id="circ-123")
-    assert "ChangePresentationSummary" in presenter_prompt
+    verify_task = registry.load("verify_task")
+    verify_prompt = verify_task.render(
+        circular_id="circ-123",
+        circular_title="AML Limit Update",
+        circular_summary="Lower cash limit.",
+        clause_references="- **3.1** (threshold): 50,000",
+        obligation_mappings="- **[3.1] `TXN_LIMIT`**: 100k -> 50k",
+        impact_analysis="Low risk.",
+        modified_repositories="### `bank-org/core`",
+        verdict_file_path=".circulex/verification_verdict.json",
+        commit_messages_file_path=".circulex/commit_messages.json",
+    )
+    assert (
+        "# Regulatory Compliance Code Verification & PR Authoring (`circ-123`)"
+        in verify_prompt
+    )
+    assert ".circulex/verification_verdict.json" in verify_prompt
+    assert ".circulex/commit_messages.json" in verify_prompt
+
+    verify_feedback = registry.load("verify_feedback_task")
+    verify_fb_prompt = verify_feedback.render(
+        circular_id="circ-123",
+        repository_full_name="bank-org/core",
+        repo_dir_name="core",
+        pr_number=7,
+        feedback="Tighten validation.",
+        verification_summary="- **Status:** PASSED",
+        verdict_file_path=".circulex/verification_verdict.json",
+        pr_comment_file_path=".circulex/prs/core/PR_COMMENT.md",
+        commit_messages_file_path=".circulex/commit_messages.json",
+    )
+    assert (
+        "# PR Review Feedback Verification & Comment Authoring (`circ-123`)"
+        in verify_fb_prompt
+    )
+    assert ".circulex/prs/core/PR_COMMENT.md" in verify_fb_prompt
+    assert ".circulex/commit_messages.json" in verify_fb_prompt
 
     feedback_task = registry.load("feedback_task")
     feedback_prompt = feedback_task.render(

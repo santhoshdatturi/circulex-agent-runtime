@@ -29,11 +29,7 @@ from runtime.schemas.compliance import (
     PolicyMappingSpec,
     RegulatoryClause,
 )
-from runtime.schemas.reports import (
-    ChangePresentationSummary,
-    CommandCheckResult,
-    VerificationResult,
-)
+from runtime.schemas.reports import CommandCheckResult, VerificationResult
 from runtime.schemas.temporal import RunCompliancePipelineInput, TargetRepositorySpec
 
 
@@ -302,7 +298,7 @@ async def test_coding_runner_passes_session_name_and_extracts_goose_tokens(
         return _FakeProc()
 
     monkeypatch.setattr(
-        "runtime.agents.coding_runner.asyncio.create_subprocess_exec",
+        "runtime.agents.box_runner.asyncio.create_subprocess_exec",
         _fake_exec,
     )
 
@@ -406,10 +402,19 @@ async def test_compliance_pipeline_flushes_usage_on_completion(
     runner.run = AsyncMock(
         return_value=CommandCheckResult(command=["box"], exit_code=0)
     )
-    presenter = MagicMock()
-    presenter.run = AsyncMock(
-        return_value=ChangePresentationSummary(overview="ok", parameter_changes=[])
-    )
+
+    async def _fake_verify_run(_task_md: str) -> CommandCheckResult:
+        settings.global_verification_verdict_file.parent.mkdir(
+            parents=True, exist_ok=True
+        )
+        settings.global_verification_verdict_file.write_text(
+            '{"passed": true, "summary": "ok", "repos": [], "feedback_for_coding_agent": ""}',
+            encoding="utf-8",
+        )
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    verifier = MagicMock()
+    verifier.run = AsyncMock(side_effect=_fake_verify_run)
 
     await cp_module.run_compliance_pipeline_impl(
         RunCompliancePipelineInput(
@@ -423,7 +428,7 @@ async def test_compliance_pipeline_flushes_usage_on_completion(
         interpreter=interp,
         policy_mapper=mapper,
         coding_runner=runner,
-        change_presenter=presenter,
+        verification_runner=verifier,
     )
     backend.report_ai_usage.assert_awaited_once()
 

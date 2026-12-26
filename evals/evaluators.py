@@ -14,7 +14,7 @@ from runtime.schemas.compliance import (
     ParsedCircular,
     PolicyMappingSpec,
 )
-from runtime.schemas.reports import ChangePresentationSummary, VerificationResult
+from runtime.schemas.reports import VerificationVerdictReport
 
 _FORBIDDEN_MAPPER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b[\w./-]+\.(?:py|ts|tsx|js|jsx|go|java|kt|rs|sql)\b", re.IGNORECASE),
@@ -52,19 +52,6 @@ def _coerce_mapping_spec(raw: Any) -> PolicyMappingSpec | None:
     if isinstance(raw, str):
         try:
             return PolicyMappingSpec.model_validate_json(raw)
-        except ValueError:
-            return None
-    return None
-
-
-def _coerce_presentation(raw: Any) -> ChangePresentationSummary | None:
-    if isinstance(raw, ChangePresentationSummary):
-        return raw
-    if isinstance(raw, dict):
-        return ChangePresentationSummary.model_validate(raw)
-    if isinstance(raw, str):
-        try:
-            return ChangePresentationSummary.model_validate_json(raw)
         except ValueError:
             return None
     return None
@@ -314,112 +301,6 @@ class PolicyMapperComplianceEvaluator(Evaluator[Any, Any]):
         ]
 
 
-class ChangePresenterGroundingEvaluator(Evaluator[Any, Any]):
-    """Deterministic anti-fabrication and coverage evaluator for `ChangePresenterAgent`."""
-
-    def __init__(self, *, name: str = "change_presenter_deterministic") -> None:
-        super().__init__(name=name)
-
-    @override
-    def evaluate(
-        self, evaluation_case: EvaluationData[Any, Any]
-    ) -> list[EvaluationOutput]:
-        summary = _coerce_presentation(evaluation_case.actual_output)
-        if summary is None:
-            return [
-                EvaluationOutput(
-                    score=0.0,
-                    test_pass=False,
-                    reason="Actual output could not be parsed as ChangePresentationSummary.",
-                )
-            ]
-
-        meta = evaluation_case.metadata or {}
-        if meta.get("expect_empty"):
-            passed = len(summary.parameter_changes) == 0 and bool(
-                summary.overview.strip()
-            )
-            return [
-                EvaluationOutput(
-                    score=1.0 if passed else 0.0,
-                    test_pass=passed,
-                    reason=(
-                        "Empty diff produced empty parameter_changes with overview."
-                        if passed
-                        else "Expected empty parameter_changes and non-empty overview."
-                    ),
-                )
-            ]
-
-        verifications = [
-            VerificationResult.model_validate(v) for v in meta.get("verifications", [])
-        ]
-        known_repos = {v.repo_full_name for v in verifications}
-        known_files = {
-            (v.repo_full_name, f) for v in verifications for f in v.changed_files
-        }
-        diff_by_repo = {v.repo_full_name: v.diff_patch for v in verifications}
-
-        reasons: list[str] = []
-        if not summary.overview.strip():
-            reasons.append("Overview is empty.")
-        if not summary.parameter_changes:
-            reasons.append("No parameter_changes reported for non-empty diff.")
-
-        for change in summary.parameter_changes:
-            if known_repos and change.repository not in known_repos:
-                reasons.append(f"Fabricated repository '{change.repository}'.")
-                continue
-            if known_files and (change.repository, change.file_path) not in known_files:
-                reasons.append(
-                    f"Fabricated or unmodified file_path '{change.file_path}' in '{change.repository}'."
-                )
-            patch_norm = _normalize_token(diff_by_repo.get(change.repository, ""))
-            if (
-                meta.get("strict_value_grounding", True)
-                and patch_norm
-                and change.new_value.strip()
-            ):
-                tokens = [
-                    _normalize_token(t)
-                    for t in re.findall(r"[A-Za-z0-9_.-]+", change.new_value)
-                    if len(t) >= 2
-                ]
-                if tokens and not any(tok in patch_norm for tok in tokens):
-                    reasons.append(
-                        f"new_value '{change.new_value}' not evidenced in diff for {change.file_path}."
-                    )
-
-        expected_changes = list(meta.get("expected_changes", []))
-        matched = 0
-        for exp in expected_changes:
-            hit = any(
-                c.repository == exp["repository"]
-                and c.file_path == exp["file_path"]
-                and (not exp.get("clause_id") or c.clause_id == exp["clause_id"])
-                for c in summary.parameter_changes
-            )
-            if hit:
-                matched += 1
-            else:
-                reasons.append(
-                    f"Missing expected change for {exp['repository']}:{exp['file_path']} "
-                    f"(clause {exp.get('clause_id', '-')})."
-                )
-
-        coverage = matched / len(expected_changes) if expected_changes else 1.0
-        passed = len(reasons) == 0
-        return [
-            EvaluationOutput(
-                score=1.0 if passed else min(coverage, 0.75),
-                test_pass=passed,
-                reason="; ".join(reasons)
-                if reasons
-                else "All diff grounding checks passed.",
-            )
-        ]
-
-
 class SupervisorTrajectoryEvaluator(Evaluator[Any, Any]):
     """Deterministic tool-sequence and retry-order evaluator for `SupervisorAgent`."""
 
@@ -598,6 +479,89 @@ class CodingWorkspaceEvaluator(Evaluator[Any, Any]):
                 reason="; ".join(reasons)
                 if reasons
                 else "Coding workspace checks passed.",
+            )
+        ]
+
+
+def _coerce_verdict(raw: Any) -> VerificationVerdictReport | None:
+    if isinstance(raw, VerificationVerdictReport):
+        return raw
+    if isinstance(raw, dict):
+        return VerificationVerdictReport.model_validate(raw)
+    if isinstance(raw, str):
+        try:
+            return VerificationVerdictReport.model_validate_json(raw)
+        except ValueError:
+            return None
+    return None
+
+
+class VerificationVerdictEvaluator(Evaluator[Any, Any]):
+    """Deterministic evaluator for `VerificationRunner` structured verdicts."""
+
+    def __init__(self, *, name: str = "verification_verdict_deterministic") -> None:
+        super().__init__(name=name)
+
+    @override
+    def evaluate(
+        self, evaluation_case: EvaluationData[Any, Any]
+    ) -> list[EvaluationOutput]:
+        verdict = _coerce_verdict(evaluation_case.actual_output)
+        if verdict is None:
+            return [
+                EvaluationOutput(
+                    score=0.0,
+                    test_pass=False,
+                    reason="Actual output could not be parsed as VerificationVerdictReport.",
+                )
+            ]
+
+        meta = evaluation_case.metadata or {}
+        reasons: list[str] = []
+
+        if "expected_passed" in meta and verdict.passed is not bool(
+            meta["expected_passed"]
+        ):
+            reasons.append(
+                f"Expected verdict passed={meta['expected_passed']}, got {verdict.passed}."
+            )
+
+        expected_repos = {str(r) for r in meta.get("expected_repos", [])}
+        actual_repos = {r.repo_full_name for r in verdict.repos}
+        missing_repos = sorted(expected_repos - actual_repos)
+        if missing_repos:
+            reasons.append(f"Missing repo verdict(s) for: {', '.join(missing_repos)}.")
+
+        if "expected_tampered_tests" in meta:
+            expected_tampered = bool(meta["expected_tampered_tests"])
+            actual_tampered = any(r.tampered_or_missing_tests for r in verdict.repos)
+            if actual_tampered != expected_tampered:
+                reasons.append(
+                    f"Expected tampered_or_missing_tests={expected_tampered}, got {actual_tampered}."
+                )
+
+        if verdict.passed and any(
+            not r.passed or r.tampered_or_missing_tests for r in verdict.repos
+        ):
+            reasons.append(
+                "Overall verdict passed=True conflicts with failing or tampered repo verdict."
+            )
+        if not verdict.passed and not (
+            verdict.feedback_for_coding_agent.strip()
+            or any(r.issues or r.summary.strip() for r in verdict.repos)
+        ):
+            reasons.append(
+                "Rejected verdict must provide feedback_for_coding_agent or repo issues."
+            )
+
+        passed = len(reasons) == 0
+        return [
+            EvaluationOutput(
+                score=1.0 if passed else 0.0,
+                test_pass=passed,
+                reason="; ".join(reasons)
+                if reasons
+                else "Verification verdict checks passed.",
             )
         ]
 

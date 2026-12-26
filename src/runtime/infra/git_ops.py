@@ -1,7 +1,27 @@
 import asyncio
 import base64
 import os
+from collections.abc import Mapping
 from pathlib import Path
+
+
+def lookup_by_repo_name[T](entries: Mapping[str, T], repo_full_name: str) -> T | None:
+    """Look up an entry by exact full name, leaf repo name, or case-insensitive normalized key."""
+    if repo_full_name in entries:
+        return entries[repo_full_name]
+
+    repo_leaf = repo_full_name.rsplit("/", maxsplit=1)[-1]
+    if repo_leaf in entries:
+        return entries[repo_leaf]
+
+    full_lower = repo_full_name.lower()
+    leaf_lower = repo_leaf.lower()
+    for key, value in entries.items():
+        cleaned = key.strip().strip("./").rstrip("/")
+        key_leaf = cleaned.rsplit("/", maxsplit=1)[-1].lower()
+        if cleaned.lower() == full_lower or key_leaf == leaf_lower:
+            return value
+    return None
 
 
 class GitCommandError(RuntimeError):

@@ -30,6 +30,25 @@ class VerificationResult(BaseModel):
     diff_patch: str = ""
 
 
+class RepoVerificationVerdict(BaseModel):
+    """Code-and-spec audit verdict for a single modified repository."""
+
+    repo_full_name: str
+    passed: bool
+    summary: str = ""
+    issues: list[str] = Field(default_factory=list)
+    tampered_or_missing_tests: bool = False
+
+
+class VerificationVerdictReport(BaseModel):
+    """Structured verdict written by the Goose verifier to `.circulex/verification_verdict.json`."""
+
+    passed: bool
+    summary: str = ""
+    repos: list[RepoVerificationVerdict] = Field(default_factory=list)
+    feedback_for_coding_agent: str = ""
+
+
 class CommitMessage(BaseModel):
     """Conventional Commit message containing a header subject and explanatory body."""
 
@@ -41,25 +60,6 @@ class CommitMessage(BaseModel):
         subject = self.subject.strip()
         body = self.body.strip()
         return f"{subject}\n\n{body}" if body else subject
-
-
-class ObservedParameterChange(BaseModel):
-    """Concrete parameter or rule change observed in repository diffs for team review."""
-
-    repository: str
-    file_path: str
-    parameter_or_rule: str
-    previous_value: str
-    new_value: str
-    clause_id: str = ""
-    explanation: str = ""
-
-
-class ChangePresentationSummary(BaseModel):
-    """Team-facing summary of changed parameters and code deltas."""
-
-    overview: str = ""
-    parameter_changes: list[ObservedParameterChange] = Field(default_factory=list)
 
 
 class BankComplianceReport(BaseModel):
@@ -75,7 +75,5 @@ class BankComplianceReport(BaseModel):
     clause_references: list[str] = Field(default_factory=list)
     obligation_mappings: list[dict[str, Any]] = Field(default_factory=list)
     parameter_proposals: list[dict[str, Any]] = Field(default_factory=list)
-    parameter_changes: list[ObservedParameterChange] = Field(default_factory=list)
-    change_overview: str = ""
     verification_results: list[VerificationResult] = Field(default_factory=list)
     impact_analysis: str = ""

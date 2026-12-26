@@ -18,7 +18,7 @@ import socket
 import stat
 import sys
 import threading
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -29,6 +29,13 @@ from strands import Agent, tool
 
 from runtime.agents.coding_runner import CodingRunner
 from runtime.agents.model_factory import build_model
+from runtime.agents.verification_runner import (
+    VerificationRunner,
+    clear_verification_artifacts,
+    load_repo_pr_comment_markdown,
+    load_repo_pr_markdown,
+    load_verification_verdict,
+)
 from runtime.config import ModelTier, settings
 from runtime.infra.backend_client import BackendSandboxClient
 from runtime.infra.git_ops import (
@@ -40,10 +47,7 @@ from runtime.infra.git_ops import (
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.usage_tracker import UsageTracker
 from runtime.pipeline import compliance_pipeline as cp_module
-from runtime.pipeline.commit_message import (
-    clear_commit_messages_file,
-    load_commit_messages,
-)
+from runtime.pipeline.commit_message import load_commit_messages
 from runtime.pipeline.verifier import run_command_checked, verify_repository
 from runtime.schemas.reports import BankComplianceReport, CommandCheckResult
 from runtime.schemas.temporal import (
@@ -212,9 +216,11 @@ async def _scaffold_sample_inputs(root: Path) -> tuple[Path, list[Path]]:
     core_repo = workspace / "core-rules"
     reporting_repo = workspace / "reporting-svc"
 
+    sample_gitignore = "__pycache__/\n*.py[cod]\n.pytest_cache/\n"
     await _init_git_repo(
         core_repo,
         {
+            ".gitignore": sample_gitignore,
             "rules.py": _SAMPLE_CORE_RULES_PY,
             "tests/test_rules.py": _SAMPLE_CORE_RULES_TEST,
         },
@@ -222,6 +228,7 @@ async def _scaffold_sample_inputs(root: Path) -> tuple[Path, list[Path]]:
     await _init_git_repo(
         reporting_repo,
         {
+            ".gitignore": sample_gitignore,
             "formatter.py": _SAMPLE_REPORTING_PY,
             "tests/test_formatter.py": _SAMPLE_REPORTING_TEST,
         },
@@ -312,13 +319,24 @@ class _LocalGitOps(GitOpsClient):
             for k in agent_messages
         )
         source = (
-            "agent (.circulex/commit_messages.json)" if has_agent_msg else "fallback"
+            "verification_agent (.circulex/commit_messages.json)"
+            if has_agent_msg
+            else "fallback"
         )
         print(
             f"\n[LOCAL COMMIT] repo={repo_dir.name} branch={branch_name} source={source}"
         )
         print(committed)
         return True
+
+
+def _resolve_dry_run_source(
+    artifact_path: Path, artifact_content: str | None, body: str
+) -> str:
+    if artifact_content is not None and artifact_content == body.strip():
+        rel = artifact_path.relative_to(settings.workspace_dir).as_posix()
+        return f"verification_agent ({rel})"
+    return "fallback"
 
 
 class _DryRunPrClient(GitHubPrClient):
@@ -333,12 +351,115 @@ class _DryRunPrClient(GitHubPrClient):
         body: str,
         token: str,
     ) -> tuple[int, str]:
+        source = _resolve_dry_run_source(
+            settings.pr_markdown_file(full_name),
+            load_repo_pr_markdown(full_name),
+            body,
+        )
         print("\n" + "=" * 72)
-        print(f"[DRY-RUN PR] {full_name} ({head_branch} -> {base_branch})")
+        print(
+            f"[DRY-RUN PR] {full_name} ({head_branch} -> {base_branch}) source={source}"
+        )
+        if settings.global_verification_verdict_file.is_file():
+            verdict = load_verification_verdict()
+            print(
+                f"[VERIFICATION VERDICT] passed={verdict.passed} summary={verdict.summary}"
+            )
         print(f"Title: {title}\n")
         print(body)
         print("=" * 72 + "\n")
         return 1, f"local://preview/{full_name}/pull/1"
+
+    @override
+    async def post_pr_comment(
+        self,
+        *,
+        full_name: str,
+        pr_number: int,
+        body: str,
+        token: str,
+    ) -> None:
+        source = _resolve_dry_run_source(
+            settings.pr_comment_markdown_file(full_name),
+            load_repo_pr_comment_markdown(full_name),
+            body,
+        )
+        print("\n" + "=" * 72)
+        print(f"[DRY-RUN PR COMMENT] {full_name}#{pr_number} source={source}")
+        print(body)
+        print("=" * 72 + "\n")
+
+
+async def _run_local_goose_cli(
+    task_file: Path,
+    *,
+    timeout_seconds: float,
+    env: dict[str, str],
+) -> CommandCheckResult:
+    rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
+    return await run_command_checked(
+        [
+            "goose",
+            "run",
+            "--no-session",
+            "--with-builtin",
+            "developer",
+            "-i",
+            rel_task,
+        ],
+        cwd=settings.workspace_dir,
+        timeout_seconds=timeout_seconds,
+        env=env,
+    )
+
+
+def _build_workspace_read_tools(
+    workspace: Path,
+) -> tuple[Callable[[str], Path], object, object]:
+    def _safe_read(rel_path: str) -> Path:
+        candidate = (workspace / rel_path).resolve()
+        if not candidate.is_relative_to(workspace):
+            raise ValueError(f"Path escapes workspace: {rel_path}")
+        return candidate
+
+    @tool
+    def list_workspace_files() -> str:
+        """List all files inside the global workspace (excluding .git)."""
+        files = [
+            p.relative_to(workspace).as_posix()
+            for p in sorted(workspace.rglob("*"))
+            if p.is_file() and ".git" not in p.parts
+        ]
+        return "\n".join(files)
+
+    @tool
+    def read_workspace_file(relative_path: str) -> str:
+        """Read a file inside the global workspace."""
+        return _safe_read(relative_path).read_text(encoding="utf-8")
+
+    return _safe_read, list_workspace_files, read_workspace_file
+
+
+async def _run_local_mode(
+    mode: str,
+    *,
+    run_box: Callable[[], Awaitable[CommandCheckResult]],
+    prepare_and_write_task: Callable[[], Awaitable[Path]],
+    timeout_seconds: float,
+    env: dict[str, str],
+    run_mock: Callable[[], Awaitable[CommandCheckResult]],
+    run_strands: Callable[[], Awaitable[CommandCheckResult]],
+) -> CommandCheckResult:
+    if mode == "box":
+        return await run_box()
+    task_file = await prepare_and_write_task()
+    if mode == "goose":
+        return await _run_local_goose_cli(
+            task_file, timeout_seconds=timeout_seconds, env=env
+        )
+    if mode == "mock":
+        return await run_mock()
+    return await run_strands()
 
 
 class _LocalCodingRunner(CodingRunner):
@@ -353,96 +474,48 @@ class _LocalCodingRunner(CodingRunner):
         *,
         timeout_seconds: float = 1800.0,
         usage_tracker: UsageTracker | None = None,
-        stage: str = "coding_goose",
+        stage: str | None = None,
     ) -> CommandCheckResult:
-        if self._mode == "box":
-            return await super().run(
+        return await _run_local_mode(
+            self._mode,
+            run_box=lambda: super(_LocalCodingRunner, self).run(
                 task_markdown,
                 timeout_seconds=timeout_seconds,
                 usage_tracker=usage_tracker,
                 stage=stage,
-            )
+            ),
+            prepare_and_write_task=lambda: self.write_task_file(task_markdown),
+            timeout_seconds=timeout_seconds,
+            env=self._build_sandbox_env(),
+            run_mock=self._run_mock,
+            run_strands=lambda: self._run_strands(task_markdown),
+        )
 
-        task_file = await self.write_task_file(task_markdown)
-        clear_commit_messages_file()
-        if self._mode == "goose":
-            rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
-            return await run_command_checked(
-                [
-                    "goose",
-                    "run",
-                    "--no-session",
-                    "--with-builtin",
-                    "developer",
-                    "-i",
-                    rel_task,
-                ],
-                cwd=settings.workspace_dir,
-                timeout_seconds=timeout_seconds,
-                env=self._build_sandbox_env(),
-            )
-
-        if self._mode == "mock":
-            core_rules = settings.workspace_dir / "core-rules" / "rules.py"
-            if core_rules.exists():
-                core_rules.write_text(
-                    "AML_CASH_LIMIT = 50_000\n\n\n"
-                    "def requires_reporting(amount: int) -> bool:\n"
-                    "    return amount >= AML_CASH_LIMIT\n",
-                    encoding="utf-8",
-                )
-            formatter = settings.workspace_dir / "reporting-svc" / "formatter.py"
-            if formatter.exists():
-                formatter.write_text(
-                    "def build_ctr_payload(amount: int, required: bool) -> dict[str, object]:\n"
-                    '    return {\n        "amount": amount,\n'
-                    '        "reporting_required": required,\n'
-                    '        "threshold_currency": "INR",\n    }\n',
-                    encoding="utf-8",
-                )
-            settings.global_commit_messages_file.parent.mkdir(
-                parents=True, exist_ok=True
-            )
-            settings.global_commit_messages_file.write_text(
-                json.dumps(
-                    {
-                        "local-bank/core-rules": {
-                            "subject": "feat(aml): lower AML_CASH_LIMIT from 100,000 to 50,000",
-                            "body": (
-                                "Update AML_CASH_LIMIT in rules.py to 50,000 INR to satisfy "
-                                "RBI Clause 3.1 cash transaction reporting requirements."
-                            ),
-                        }
-                    },
-                    indent=2,
-                ),
+    async def _run_mock(self) -> CommandCheckResult:
+        core_rules = settings.workspace_dir / "core-rules" / "rules.py"
+        if core_rules.exists():
+            core_rules.write_text(
+                "AML_CASH_LIMIT = 50_000\n\n\n"
+                "def requires_reporting(amount: int) -> bool:\n"
+                "    return amount >= AML_CASH_LIMIT\n",
                 encoding="utf-8",
             )
-            return CommandCheckResult(command=["mock-coding"], exit_code=0)
+        formatter = settings.workspace_dir / "reporting-svc" / "formatter.py"
+        if formatter.exists():
+            formatter.write_text(
+                "def build_ctr_payload(amount: int, required: bool) -> dict[str, object]:\n"
+                '    return {\n        "amount": amount,\n'
+                '        "reporting_required": required,\n'
+                '        "threshold_currency": "INR",\n    }\n',
+                encoding="utf-8",
+            )
+        return CommandCheckResult(command=["mock-coding"], exit_code=0)
 
-        # `strands` mode: run a workspace-scoped Strands Agent to implement task.md
+    async def _run_strands(self, task_markdown: str) -> CommandCheckResult:
         workspace = settings.workspace_dir.resolve()
-
-        def _safe_path(rel_path: str) -> Path:
-            candidate = (workspace / rel_path).resolve()
-            if not candidate.is_relative_to(workspace):
-                raise ValueError(f"Path escapes workspace: {rel_path}")
-            return candidate
-
-        @tool
-        def list_workspace_files() -> str:
-            """List all files inside the global workspace (excluding .git)."""
-            files = [
-                p.relative_to(workspace).as_posix()
-                for p in sorted(workspace.rglob("*"))
-                if p.is_file() and ".git" not in p.parts
-            ]
-            return "\n".join(files)
-
-        @tool
-        def read_workspace_file(relative_path: str) -> str:
-            """Read a file inside the global workspace."""
-            return _safe_path(relative_path).read_text(encoding="utf-8")
+        _safe_path, list_workspace_files, read_workspace_file = (
+            _build_workspace_read_tools(workspace)
+        )
 
         @tool
         def write_workspace_file(relative_path: str, content: str) -> str:
@@ -466,6 +539,145 @@ class _LocalCodingRunner(CodingRunner):
             f"Implement the following specification across the workspace repositories:\n\n{task_markdown}"
         )
         return CommandCheckResult(command=["strands-coding"], exit_code=0)
+
+
+class _LocalVerificationRunner(VerificationRunner):
+    def __init__(self, *, mode: str) -> None:
+        super().__init__()
+        self._mode = mode
+
+    @override
+    async def run(
+        self,
+        task_markdown: str,
+        *,
+        timeout_seconds: float = 1800.0,
+        usage_tracker: UsageTracker | None = None,
+        stage: str | None = None,
+    ) -> CommandCheckResult:
+        async def _prepare_and_write() -> Path:
+            clear_verification_artifacts()
+            return await self.write_task_file(task_markdown)
+
+        return await _run_local_mode(
+            self._mode,
+            run_box=lambda: super(_LocalVerificationRunner, self).run(
+                task_markdown,
+                timeout_seconds=timeout_seconds,
+                usage_tracker=usage_tracker,
+                stage=stage,
+            ),
+            prepare_and_write_task=_prepare_and_write,
+            timeout_seconds=timeout_seconds,
+            env=self._build_sandbox_env(),
+            run_mock=self._run_mock,
+            run_strands=lambda: self._run_strands(task_markdown),
+        )
+
+    async def _run_mock(self) -> CommandCheckResult:
+        git_client = GitOpsClient(workspace_dir=settings.workspace_dir)
+        repo_verdicts: list[dict[str, object]] = []
+        commit_messages: dict[str, dict[str, str]] = {}
+        for repo_dir in sorted(settings.workspace_dir.iterdir()):
+            if not repo_dir.is_dir() or repo_dir.name == ".circulex":
+                continue
+            if not (repo_dir / ".git").exists():
+                continue
+            changed = await git_client.changed_files(repo_dir)
+            if not changed:
+                continue
+            repo_full_name = f"local-bank/{repo_dir.name}"
+            repo_verdicts.append(
+                {
+                    "repo_full_name": repo_full_name,
+                    "passed": True,
+                    "summary": f"Verified changes in {', '.join(changed)}.",
+                    "issues": [],
+                    "tampered_or_missing_tests": False,
+                }
+            )
+            commit_messages[repo_full_name] = {
+                "subject": f"feat(compliance): update {repo_dir.name} regulatory rules",
+                "body": f"Verified changes in {', '.join(changed)} for circular {settings.CIRCULAR_ID}.",
+            }
+            pr_path = settings.pr_markdown_file(repo_full_name)
+            pr_path.parent.mkdir(parents=True, exist_ok=True)
+            pr_path.write_text(
+                f"## Overview\n\nImplemented regulatory compliance updates in `{repo_full_name}`.\n\n"
+                "### Modified Files\n"
+                + "\n".join(f"- `{p}`" for p in changed)
+                + "\n\n### Verification\n- Automated test suite and code audit passed.\n",
+                encoding="utf-8",
+            )
+        settings.global_commit_messages_file.parent.mkdir(parents=True, exist_ok=True)
+        settings.global_commit_messages_file.write_text(
+            json.dumps(commit_messages, indent=2),
+            encoding="utf-8",
+        )
+        verdict_path = settings.global_verification_verdict_file
+        verdict_path.parent.mkdir(parents=True, exist_ok=True)
+        verdict_path.write_text(
+            json.dumps(
+                {
+                    "passed": True,
+                    "summary": "All modified repositories passed mock code audit.",
+                    "repos": repo_verdicts,
+                    "feedback_for_coding_agent": "",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return CommandCheckResult(command=["mock-verifier"], exit_code=0)
+
+    async def _run_strands(self, task_markdown: str) -> CommandCheckResult:
+        workspace = settings.workspace_dir.resolve()
+        circulex_dir = (workspace / ".circulex").resolve()
+        git_client = GitOpsClient(workspace_dir=workspace)
+        _safe_read, list_workspace_files, read_workspace_file = (
+            _build_workspace_read_tools(workspace)
+        )
+
+        def _safe_circulex_write(rel_path: str) -> Path:
+            candidate = (workspace / rel_path).resolve()
+            if not candidate.is_relative_to(circulex_dir):
+                raise ValueError(
+                    f"Verifier may only write inside .circulex/: {rel_path}"
+                )
+            return candidate
+
+        @tool
+        async def git_diff_repo(repo_dir_name: str) -> str:
+            """Inspect git diff and untracked files for a repository inside the workspace."""
+            repo_path = _safe_read(repo_dir_name)
+            return await git_client.diff_patch(repo_path) or "(no diff)"
+
+        @tool
+        def write_circulex_file(relative_path: str, content: str) -> str:
+            """Write a verification verdict or PR markdown file strictly under .circulex/."""
+            target = _safe_circulex_write(relative_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return f"Wrote {relative_path}"
+
+        agent = Agent(
+            model=build_model(ModelTier.REASONING, temperature=0.0),
+            tools=[
+                list_workspace_files,
+                read_workspace_file,
+                git_diff_repo,
+                write_circulex_file,
+            ],
+            system_prompt=(
+                "You are an independent compliance code verification agent. "
+                "Repositories are read-only; inspect diffs and files, verify test integrity, "
+                "write `.circulex/verification_verdict.json`, and when passed write each repo's "
+                "`PR.md` under `.circulex/prs/` and `.circulex/commit_messages.json`."
+            ),
+            callback_handler=None,
+        )
+        await agent.invoke_async(task_markdown)
+        return CommandCheckResult(command=["strands-verifier"], exit_code=0)
 
 
 async def _run_local(
@@ -534,7 +746,7 @@ async def _run_local(
                 "[LOCAL REPORT] "
                 f"scope={report.change_scope} "
                 f"proposals={len(report.parameter_proposals)} "
-                f"code_changes={len(report.parameter_changes)}"
+                f"verifications={len(report.verification_results)}"
             )
 
         summary_line = await asyncio.to_thread(_summarize)
@@ -608,6 +820,7 @@ async def _run_local(
                 ),
                 pr_client=_DryRunPrClient(),
                 coding_runner=_LocalCodingRunner(mode=coding_mode),
+                verification_runner=_LocalVerificationRunner(mode=coding_mode),
             )
 
     print(f"\nCompleted local run! Opened {len(results)} dry-run PR(s):")

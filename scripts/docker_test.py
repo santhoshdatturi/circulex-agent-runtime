@@ -25,8 +25,10 @@ _SMOKE_COMMANDS = (
     "uv run pytest\n"
     "mkdir -p /opt/circulex/workspace\n"
     "PROFILE=$(uv run python -c 'from runtime.agents.coding_runner import CodingRunner; print(CodingRunner()._resolve_profile_path())')\n"
+    "VERIFIER_PROFILE=$(uv run python -c 'from runtime.agents.verification_runner import VerificationRunner; print(VerificationRunner()._resolve_profile_path())')\n"
     "cd /opt/circulex/workspace\n"
     'box run --no-banner "$PROFILE" -- --version\n'
+    'box run --no-banner "$VERIFIER_PROFILE" -- --version\n'
     "cd /opt/circulex/circulex-agent-runtime\n"
     "uv run python scripts/local_run.py --reset --root-dir /opt/circulex --coding-mode mock\n"
 )

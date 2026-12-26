@@ -9,10 +9,11 @@ from runtime.schemas.compliance import (
 )
 from runtime.schemas.reports import (
     BankComplianceReport,
-    ChangePresentationSummary,
     CommandCheckResult,
-    ObservedParameterChange,
+    CommitMessage,
+    RepoVerificationVerdict,
     VerificationResult,
+    VerificationVerdictReport,
 )
 from runtime.schemas.temporal import (
     ApplyPrFeedbackInput,
@@ -28,17 +29,17 @@ from runtime.schemas.temporal import (
 __all__ = [
     "ApplyPrFeedbackInput",
     "BankComplianceReport",
-    "ChangePresentationSummary",
     "CommandCheckResult",
+    "CommitMessage",
     "ImplementationSpec",
     "ObligationMapping",
-    "ObservedParameterChange",
     "ParameterProposal",
     "ParsedCircular",
     "PolicyMappingSpec",
     "PullRequestResult",
     "RegulatoryClause",
     "RepoTaskSpec",
+    "RepoVerificationVerdict",
     "RunCompliancePipelineInput",
     "SandboxGitHubTokensResponse",
     "SandboxMcpServer",
@@ -46,4 +47,5 @@ __all__ = [
     "ScopedGitHubToken",
     "TargetRepositorySpec",
     "VerificationResult",
+    "VerificationVerdictReport",
 ]
