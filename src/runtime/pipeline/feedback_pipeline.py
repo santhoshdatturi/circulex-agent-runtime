@@ -13,6 +13,11 @@ from runtime.infra.git_ops import GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
+from runtime.pipeline.commit_message import (
+    clear_commit_messages_file,
+    load_commit_messages,
+    resolve_feedback_commit_message,
+)
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import (
     format_verification_failures,
@@ -42,6 +47,7 @@ async def _run_feedback_verification(
             "applying_pr_feedback",
             f"{payload.repository_full_name} (attempt={attempt})",
         )
+        clear_commit_messages_file()
         task_md = render_feedback_task_markdown(
             payload,
             detected_commands=detected_commands,
@@ -128,10 +134,16 @@ async def apply_pr_feedback_impl(
             token = await backend_client.get_token_for_repository(
                 payload.repository_full_name
             )
+            commit_messages = load_commit_messages()
+            commit_msg = resolve_feedback_commit_message(
+                messages=commit_messages,
+                payload=payload,
+                verification=verification,
+            )
             await git.commit_and_push(
                 repo_dir,
                 branch_name=branch_name,
-                message=f"fix(compliance): address PR #{payload.pr_number} review feedback",
+                message=commit_msg.format(),
                 token=token,
             )
             if verification.status == "skipped" and not verification.checks:

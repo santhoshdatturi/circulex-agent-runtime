@@ -78,6 +78,19 @@ async def _ensure_circulex_excluded(repo_dir: Path) -> None:
     await asyncio.to_thread(_update)
 
 
+def build_commit_args(message: str) -> list[str]:
+    """Build `git commit` args, splitting `<subject>\\n\\n<body>` into separate `-m` flags."""
+    normalized = message.replace("\r\n", "\n").strip()
+    if "\n\n" in normalized:
+        subject, body = (part.strip() for part in normalized.split("\n\n", maxsplit=1))
+    else:
+        subject, body = normalized, ""
+    args = ["commit", "-m", subject]
+    if body:
+        args.extend(["-m", body])
+    return args
+
+
 class GitOpsClient:
     """Manages outer-runtime Git cloning, branching, excluding `.circulex/`, and pushing."""
 
@@ -181,7 +194,7 @@ class GitOpsClient:
         if not staged.strip():
             return False
 
-        await run_git(["commit", "-m", message], cwd=repo_dir)
+        await run_git(build_commit_args(message), cwd=repo_dir)
         await run_git(
             ["push", "-u", "origin", f"HEAD:refs/heads/{branch_name}"],
             cwd=repo_dir,

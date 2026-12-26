@@ -14,6 +14,7 @@ from runtime.infra.usage_tracker import (
     extract_goose_usage_from_session_db,
     get_active_usage_tracker,
 )
+from runtime.pipeline.commit_message import clear_commit_messages_file
 from runtime.pipeline.verifier import _subprocess_env, truncate_tail
 from runtime.prompts.registry import PromptRegistry
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
@@ -321,6 +322,7 @@ class CodingRunner:
     ) -> CommandCheckResult:
         """Write `/opt/circulex/workspace/.circulex/task.md` and run Goose inside `box`."""
         task_file = await self.write_task_file(task_markdown)
+        clear_commit_messages_file()
         rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
         profile_path = await asyncio.to_thread(self._resolve_profile_path)
         session_name = f"circulex-{uuid4().hex[:12]}"

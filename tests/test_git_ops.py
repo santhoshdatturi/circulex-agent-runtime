@@ -44,10 +44,16 @@ async def test_git_ops_excludes_circulex_and_pushes_to_remote(tmp_path: Path) ->
     pushed = await git_ops.commit_and_push(
         repo_dir,
         branch_name="circulex/circ-1",
-        message="feat: update limit",
+        message="feat(limits): update limit\n\nLower LIMIT to 100 per Clause 3.1.",
         token="ghs_test_secret",
     )
     assert pushed is True
+
+    commit_body = await run_git(["log", "-1", "--format=%B"], cwd=repo_dir)
+    assert (
+        "feat(limits): update limit\n\nLower LIMIT to 100 per Clause 3.1."
+        in commit_body
+    )
 
     # Verify `.circulex/task.md` was NOT committed to the branch
     committed_files = await run_git(

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -128,6 +129,7 @@ def test_coding_runner_strips_outer_secrets_and_renders_global_task(
         "do NOT invent new test files/suites or add explanatory code comments"
         in task_md
     )
+    assert ".circulex/commit_messages.json" in task_md
 
 
 async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
@@ -483,8 +485,9 @@ async def test_compliance_pipeline_handles_scriptless_repo_and_presenter_fallbac
     backend.get_token_for_repository = AsyncMock(return_value="ghs_tok")
 
     git_ops = GitOpsClient(workspace_dir=tmp_path / "workspace")
+    commit_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(git_ops, "clone_or_checkout", AsyncMock(return_value=repo_dir))
-    monkeypatch.setattr(git_ops, "commit_and_push", AsyncMock(return_value=True))
+    monkeypatch.setattr(git_ops, "commit_and_push", commit_mock)
 
     pr_client = MagicMock()
     pr_client.ensure_pull_request = AsyncMock(
@@ -499,6 +502,18 @@ async def test_compliance_pipeline_handles_scriptless_repo_and_presenter_fallbac
     async def _fake_goose_run(_task_md: str) -> CommandCheckResult:
         (repo_dir / "config.js").write_text(
             "export const RETENTION_DAYS = 90;\n", encoding="utf-8"
+        )
+        settings.global_commit_messages_file.parent.mkdir(parents=True, exist_ok=True)
+        settings.global_commit_messages_file.write_text(
+            json.dumps(
+                {
+                    "santhoshdatturi/todoer": {
+                        "subject": "feat(retention): reduce RETENTION_DAYS from 180 to 90",
+                        "body": "Lower RETENTION_DAYS in config.js from 180 to 90 to comply with Clause 2.1.",
+                    }
+                }
+            ),
+            encoding="utf-8",
         )
         return CommandCheckResult(command=["box"], exit_code=0)
 
@@ -533,6 +548,10 @@ async def test_compliance_pipeline_handles_scriptless_repo_and_presenter_fallbac
     assert "RETENTION_DAYS" in pr_body
     assert "`180`" in pr_body
     assert "`90`" in pr_body
+    assert commit_mock.call_args.kwargs["message"] == (
+        "feat(retention): reduce RETENTION_DAYS from 180 to 90\n\n"
+        "Lower RETENTION_DAYS in config.js from 180 to 90 to comply with Clause 2.1."
+    )
 
 
 async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_exist(
@@ -710,8 +729,14 @@ async def test_feedback_pipeline_retries_verification_and_reports_detailed_failu
 
     assert len(prompts) == 2
     assert "`uv run pytest`" in prompts[0]
+    assert ".circulex/commit_messages.json" in prompts[0]
     assert "AssertionError: expected 200" in prompts[1]
     git_ops.commit_and_push.assert_awaited_once()
+    feedback_commit_msg = git_ops.commit_and_push.call_args.kwargs["message"]
+    assert feedback_commit_msg.startswith(
+        "fix(compliance): address PR #1 review feedback\n\n"
+    )
+    assert "Make the tests more robust" in feedback_commit_msg
     pr_client.post_pr_comment.assert_awaited_once()
 
     scriptless_prompt = render_feedback_task_markdown(payload, detected_commands=[])

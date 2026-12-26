@@ -22,6 +22,11 @@ from runtime.infra.s3_client import download_circular, upload_report_file
 from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.checkpoints import CheckpointStore
+from runtime.pipeline.commit_message import (
+    clear_commit_messages_file,
+    load_commit_messages,
+    resolve_compliance_commit_message,
+)
 from runtime.pipeline.document_loader import load_circular_markdown
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import format_verification_failures, verify_repository
@@ -181,6 +186,7 @@ async def _run_coding_and_verification(
 
     for attempt in range(1, settings.MAX_CODING_ATTEMPTS + 1):
         set_stage(tracker, "running_coding_agent", f"attempt={attempt}")
+        clear_commit_messages_file()
         task_md = render_global_task_markdown(
             spec,
             parsed=parsed,
@@ -228,13 +234,24 @@ async def _open_pull_requests(
     github: GitHubPrClient,
 ) -> list[PullRequestResult]:
     pr_results: list[PullRequestResult] = []
+    commit_messages = load_commit_messages()
+    allow_default = len(modified_repos) == 1
     for full_name, repo_dir, ver in modified_repos:
         repo_spec = repo_by_name[full_name]
         token = await backend_client.get_token_for_repository(full_name)
+        commit_msg = resolve_compliance_commit_message(
+            messages=commit_messages,
+            repo_full_name=full_name,
+            allow_default=allow_default,
+            circular_id=circular_id,
+            parsed=parsed,
+            verification=ver,
+            presentation=presentation,
+        )
         await git.commit_and_push(
             repo_dir,
             branch_name=branch_name,
-            message=f"feat(compliance): implement circular {circular_id}",
+            message=commit_msg.format(),
             token=token,
         )
         pr_number, pr_url = await github.ensure_pull_request(

@@ -31,10 +31,19 @@ from runtime.agents.coding_runner import CodingRunner
 from runtime.agents.model_factory import build_model
 from runtime.config import ModelTier, settings
 from runtime.infra.backend_client import BackendSandboxClient
-from runtime.infra.git_ops import GitOpsClient, _ensure_circulex_excluded, run_git
+from runtime.infra.git_ops import (
+    GitOpsClient,
+    _ensure_circulex_excluded,
+    build_commit_args,
+    run_git,
+)
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.usage_tracker import UsageTracker
 from runtime.pipeline import compliance_pipeline as cp_module
+from runtime.pipeline.commit_message import (
+    clear_commit_messages_file,
+    load_commit_messages,
+)
 from runtime.pipeline.verifier import run_command_checked, verify_repository
 from runtime.schemas.reports import BankComplianceReport, CommandCheckResult
 from runtime.schemas.temporal import (
@@ -294,7 +303,21 @@ class _LocalGitOps(GitOpsClient):
         staged = await run_git(["diff", "--cached", "--name-only"], cwd=repo_dir)
         if not staged.strip():
             return False
-        await run_git(["commit", "-m", message], cwd=repo_dir)
+        await run_git(build_commit_args(message), cwd=repo_dir)
+        committed = await run_git(["log", "-1", "--format=%B"], cwd=repo_dir)
+        agent_messages = load_commit_messages()
+        repo_leaf = repo_dir.name.lower()
+        has_agent_msg = any(
+            k.strip().strip("./").rsplit("/", maxsplit=1)[-1].lower() == repo_leaf
+            for k in agent_messages
+        )
+        source = (
+            "agent (.circulex/commit_messages.json)" if has_agent_msg else "fallback"
+        )
+        print(
+            f"\n[LOCAL COMMIT] repo={repo_dir.name} branch={branch_name} source={source}"
+        )
+        print(committed)
         return True
 
 
@@ -341,6 +364,7 @@ class _LocalCodingRunner(CodingRunner):
             )
 
         task_file = await self.write_task_file(task_markdown)
+        clear_commit_messages_file()
         if self._mode == "goose":
             rel_task = task_file.relative_to(settings.workspace_dir).as_posix()
             return await run_command_checked(
@@ -376,6 +400,24 @@ class _LocalCodingRunner(CodingRunner):
                     '        "threshold_currency": "INR",\n    }\n',
                     encoding="utf-8",
                 )
+            settings.global_commit_messages_file.parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            settings.global_commit_messages_file.write_text(
+                json.dumps(
+                    {
+                        "local-bank/core-rules": {
+                            "subject": "feat(aml): lower AML_CASH_LIMIT from 100,000 to 50,000",
+                            "body": (
+                                "Update AML_CASH_LIMIT in rules.py to 50,000 INR to satisfy "
+                                "RBI Clause 3.1 cash transaction reporting requirements."
+                            ),
+                        }
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             return CommandCheckResult(command=["mock-coding"], exit_code=0)
 
         # `strands` mode: run a workspace-scoped Strands Agent to implement task.md

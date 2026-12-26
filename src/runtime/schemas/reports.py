@@ -30,6 +30,19 @@ class VerificationResult(BaseModel):
     diff_patch: str = ""
 
 
+class CommitMessage(BaseModel):
+    """Conventional Commit message containing a header subject and explanatory body."""
+
+    subject: str
+    body: str = ""
+
+    def format(self) -> str:
+        """Render as `<subject>\\n\\n<body>`, or `<subject>` when body is empty."""
+        subject = self.subject.strip()
+        body = self.body.strip()
+        return f"{subject}\n\n{body}" if body else subject
+
+
 class ObservedParameterChange(BaseModel):
     """Concrete parameter or rule change observed in repository diffs for team review."""
 

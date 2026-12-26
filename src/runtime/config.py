@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     def global_task_file(self) -> Path:
         return self.workspace_dir / ".circulex" / "task.md"
 
+    @property
+    def global_commit_messages_file(self) -> Path:
+        return self.workspace_dir / ".circulex" / "commit_messages.json"
+
     def resolve_ai_gateway_config(self) -> tuple[str, str]:
         """Return `(gateway_url, api_key)` or raise if either is unset."""
         gateway_url = self.AI_GATEWAY_URL.strip().rstrip("/")
