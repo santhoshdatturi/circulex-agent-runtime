@@ -3,9 +3,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from runtime.config import settings
-from runtime.infra.git_ops import GitOpsClient, run_git
+from runtime.infra.git_ops import GitCommandError, GitOpsClient, run_git
 from runtime.pipeline import compliance_pipeline as cp_module
 from runtime.schemas.compliance import (
     ImplementationSpec,
@@ -530,3 +531,145 @@ def test_branch_name_deduplicates_reference_and_fallback_pr_body_handles_empty_t
     )
     assert "## Regulatory Circular: Regulatory Compliance Update" in body
     assert "**Reference:** RBI / RBI/2026/01" in body
+
+
+async def test_compliance_pipeline_raises_structured_no_changes_and_partial_pr_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    circular_file = tmp_path / "circulars" / "circ-123" / "rbi.txt"
+    circular_file.parent.mkdir(parents=True)
+    circular_file.write_text("# Clause 1\nInformational notice.", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cp_module, "download_circular", AsyncMock(return_value=circular_file)
+    )
+    monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
+
+    parsed = ParsedCircular(title="Notice", summary="Informational.")
+    spec = ImplementationSpec(mappings=[], impact_analysis="No impact.")
+
+    backend = MagicMock()
+    backend.get_mcp_servers = AsyncMock(return_value=[])
+    backend.get_token_for_repository = AsyncMock(return_value="ghs_tok")
+    git_ops = MagicMock()
+    git_ops.clone_or_checkout = AsyncMock(
+        side_effect=lambda **kw: tmp_path / "workspace" / kw["full_name"].split("/")[-1]
+    )
+    interp = MagicMock()
+    interp.run = AsyncMock(return_value=parsed)
+    mapper = MagicMock()
+    mapper.run = AsyncMock(return_value=spec)
+    runner = MagicMock()
+    runner.run = AsyncMock(
+        return_value=CommandCheckResult(command=["box"], exit_code=0)
+    )
+    verifier = MagicMock()
+
+    monkeypatch.setattr(
+        cp_module,
+        "verify_repository",
+        AsyncMock(
+            return_value=VerificationResult(
+                repo_full_name="org/repo-a",
+                passed=True,
+                status="passed",
+                changed_files=[],
+            )
+        ),
+    )
+
+    payload = RunCompliancePipelineInput(
+        circular_id="circ-123",
+        s3_object_key="circulars/team-1/rbi.txt",
+        repositories=[
+            TargetRepositorySpec("r1", 1, "org/repo-a", "main", 99),
+            TargetRepositorySpec("r2", 2, "org/repo-b", "main", 99),
+        ],
+    )
+
+    with pytest.raises(ApplicationError) as no_change_exc:
+        await cp_module.run_compliance_pipeline_impl(
+            payload,
+            backend=backend,
+            git_ops=git_ops,
+            pr_client=MagicMock(),
+            interpreter=interp,
+            policy_mapper=mapper,
+            coding_runner=runner,
+            verification_runner=verifier,
+        )
+    assert no_change_exc.value.non_retryable is True
+    assert no_change_exc.value.type == "no_changes_produced"
+    assert no_change_exc.value.details[0]["error_code"] == "no_changes_produced"
+
+    # Partial PR failure: repo-a pushes and opens PR, repo-b fails on push -> opened_prs preserved
+    monkeypatch.setattr(
+        cp_module,
+        "verify_repository",
+        AsyncMock(
+            side_effect=[
+                VerificationResult(
+                    repo_full_name="org/repo-a",
+                    passed=True,
+                    status="passed",
+                    changed_files=["a.py"],
+                ),
+                VerificationResult(
+                    repo_full_name="org/repo-b",
+                    passed=True,
+                    status="passed",
+                    changed_files=["b.py"],
+                ),
+            ]
+        ),
+    )
+
+    async def _fake_verifier_pass(_task_md: str) -> CommandCheckResult:
+        _write_verdict(
+            passed=True,
+            summary="Verified both repos.",
+            repos=[
+                {"repo_full_name": "org/repo-a", "passed": True, "summary": "ok"},
+                {"repo_full_name": "org/repo-b", "passed": True, "summary": "ok"},
+            ],
+        )
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    verifier.run = AsyncMock(side_effect=_fake_verifier_pass)
+
+    push_calls = 0
+
+    async def _fake_push(*_args: object, **_kwargs: object) -> bool:
+        nonlocal push_calls
+        push_calls += 1
+        if push_calls == 2:
+            raise GitCommandError("remote rejected")
+        return True
+
+    git_ops.commit_and_push = AsyncMock(side_effect=_fake_push)
+    pr_client = MagicMock()
+    pr_client.ensure_pull_request = AsyncMock(
+        return_value=(101, "https://github.com/org/repo-a/pull/101")
+    )
+
+    with pytest.raises(ApplicationError) as partial_exc:
+        await cp_module.run_compliance_pipeline_impl(
+            payload,
+            backend=backend,
+            git_ops=git_ops,
+            pr_client=pr_client,
+            interpreter=interp,
+            policy_mapper=mapper,
+            coding_runner=runner,
+            verification_runner=verifier,
+        )
+
+    detail = partial_exc.value.details[0]
+    assert detail["error_code"] == "git_push_failed"
+    assert len(detail["opened_prs"]) == 1
+    assert detail["opened_prs"][0]["repository_id"] == "r1"
+    assert detail["opened_prs"][0]["pr_number"] == 101
+    assert len(detail["failed_repos"]) == 1
+    assert detail["failed_repos"][0]["repository_id"] == "r2"
+

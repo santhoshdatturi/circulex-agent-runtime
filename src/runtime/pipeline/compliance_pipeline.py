@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from typing import Literal
 
+import httpx
+
 from runtime.agents.box_runner import run_goose_step
 from runtime.agents.coding_runner import (
     CodingRunner,
@@ -20,7 +22,7 @@ from runtime.agents.verification_runner import (
 )
 from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
-from runtime.infra.git_ops import GitOpsClient
+from runtime.infra.git_ops import GitCommandError, GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.s3_client import download_circular, upload_report_file
 from runtime.infra.usage_tracker import track_pipeline_usage
@@ -31,6 +33,13 @@ from runtime.pipeline.commit_message import (
     resolve_compliance_commit_message,
 )
 from runtime.pipeline.document_loader import load_circular_markdown
+from runtime.pipeline.errors import (
+    build_pipeline_error,
+    build_repo_failures_from_names,
+    pipeline_step,
+    raise_pipeline_error,
+    repo_pipeline_step,
+)
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import format_verification_failures, verify_repository
 from runtime.prompts.formatting import format_deterministic_checks_markdown
@@ -137,14 +146,32 @@ async def _prepare_repositories(
 ) -> dict[str, Path]:
     repo_dirs: dict[str, Path] = {}
     for repo in repositories:
-        token = await backend_client.get_token_for_repository(repo.full_name)
-        repo_dir = await git.clone_or_checkout(
+        async with repo_pipeline_step(
+            "repo_token_unavailable",
+            (
+                f"GitHub access token unavailable for {repo.full_name}. "
+                "Verify the repository connection and retry."
+            ),
+            repository_id=repo.repository_id,
             full_name=repo.full_name,
-            default_branch=repo.default_branch,
-            branch_name=branch_name,
-            token=token,
-        )
-        await prepare_repo_toolchain(repo_dir)
+            catch=(LookupError, httpx.HTTPError),
+        ):
+            token = await backend_client.get_token_for_repository(repo.full_name)
+
+        async with repo_pipeline_step(
+            "repo_clone_failed",
+            f"Could not clone or prepare repository {repo.full_name}.",
+            repository_id=repo.repository_id,
+            full_name=repo.full_name,
+            catch=(GitCommandError, OSError, RuntimeError),
+        ):
+            repo_dir = await git.clone_or_checkout(
+                full_name=repo.full_name,
+                default_branch=repo.default_branch,
+                branch_name=branch_name,
+                token=token,
+            )
+            await prepare_repo_toolchain(repo_dir)
         repo_dirs[repo.full_name] = repo_dir
     return repo_dirs
 
@@ -154,6 +181,7 @@ async def _run_coding_and_verification(
     parsed: ParsedCircular,
     spec: ImplementationSpec,
     repo_dirs: dict[str, Path],
+    repo_by_name: dict[str, TargetRepositorySpec],
     runner: CodingRunner,
     verifier: VerificationRunner,
     git: GitOpsClient,
@@ -177,7 +205,12 @@ async def _run_coding_and_verification(
             detected_commands=detected_commands,
             previous_failures=previous_failures,
         )
-        await run_goose_step(runner, task_md, agent_label="Coding agent")
+        async with pipeline_step(
+            "coding_agent_failed",
+            "Automated code generation failed while implementing circular changes.",
+            internal_prefix=f"Coding agent failed on attempt {attempt}",
+        ):
+            await run_goose_step(runner, task_md, agent_label="Coding agent")
 
         set_stage(tracker, "verifying_repositories", f"attempt={attempt}")
         previous_failures.clear()
@@ -201,14 +234,19 @@ async def _run_coding_and_verification(
             return verifications, {}
 
         set_stage(tracker, "verifying_code_changes", f"attempt={attempt}")
-        verdict = await run_verification_audit(
-            verifier,
-            render_verify_task_markdown(
-                spec,
-                parsed=parsed,
-                verifications=modified_verifs,
-            ),
-        )
+        async with pipeline_step(
+            "verification_failed",
+            "Automated verification audit failed while checking changes.",
+            internal_prefix=f"Verification audit failed on attempt {attempt}",
+        ):
+            verdict = await run_verification_audit(
+                verifier,
+                render_verify_task_markdown(
+                    spec,
+                    parsed=parsed,
+                    verifications=modified_verifs,
+                ),
+            )
         if verdict.passed:
             pr_bodies = {
                 ver.repo_full_name: content
@@ -221,9 +259,28 @@ async def _run_coding_and_verification(
             verdict, [ver.repo_full_name for ver in modified_verifs]
         )
 
-    raise RuntimeError(
-        f"Verification failed after {settings.MAX_CODING_ATTEMPTS} coding attempt(s): "
-        f"{', '.join(previous_failures)}"
+    failing_names = list(previous_failures)
+    if len(failing_names) > 1:
+        safe_summary = (
+            f"Automated changes failed verification checks across {len(failing_names)} repositories."
+        )
+    else:
+        target = failing_names[0] if failing_names else "target repositories"
+        safe_summary = f"Automated changes failed verification checks on {target}."
+    raise build_pipeline_error(
+        "verification_failed",
+        safe_summary,
+        internal_message=(
+            f"Verification failed after {settings.MAX_CODING_ATTEMPTS} coding attempt(s): "
+            f"{', '.join(failing_names)}"
+        ),
+        non_retryable=True,
+        failed_repos=build_repo_failures_from_names(
+            failing_names,
+            repo_by_name=repo_by_name,
+            error_code="verification_failed",
+            message_for_repo="Automated verification checks failed for {repo}.",
+        ),
     )
 
 
@@ -245,7 +302,16 @@ async def _open_pull_requests(
     pr_title = format_pr_title(parsed)
     for full_name, repo_dir, ver in modified_repos:
         repo_spec = repo_by_name[full_name]
-        token = await backend_client.get_token_for_repository(full_name)
+        async with repo_pipeline_step(
+            "repo_token_unavailable",
+            f"GitHub access token unavailable for {full_name}.",
+            repository_id=repo_spec.repository_id,
+            full_name=full_name,
+            catch=(LookupError, httpx.HTTPError),
+            opened_prs=pr_results,
+        ):
+            token = await backend_client.get_token_for_repository(full_name)
+
         commit_msg = resolve_compliance_commit_message(
             messages=commit_messages,
             repo_full_name=full_name,
@@ -254,25 +320,42 @@ async def _open_pull_requests(
             verification=ver,
             spec=spec,
         )
-        await git.commit_and_push(
-            repo_dir,
-            branch_name=branch_name,
-            message=commit_msg.format(),
-            token=token,
-        )
+        async with repo_pipeline_step(
+            "git_push_failed",
+            f"Failed to push compliance branch to {full_name}.",
+            repository_id=repo_spec.repository_id,
+            full_name=full_name,
+            catch=(GitCommandError, OSError, RuntimeError),
+            opened_prs=pr_results,
+        ):
+            await git.commit_and_push(
+                repo_dir,
+                branch_name=branch_name,
+                message=commit_msg.format(),
+                token=token,
+            )
+
         body = pr_bodies.get(full_name) or format_fallback_pr_body(
             parsed=parsed,
             spec=spec,
             verification=ver,
         )
-        pr_number, pr_url = await github.ensure_pull_request(
+        async with repo_pipeline_step(
+            "pr_creation_failed",
+            f"Failed to open pull request on {full_name}.",
+            repository_id=repo_spec.repository_id,
             full_name=full_name,
-            head_branch=branch_name,
-            base_branch=repo_spec.default_branch,
-            title=pr_title,
-            body=body,
-            token=token,
-        )
+            opened_prs=pr_results,
+        ):
+            pr_number, pr_url = await github.ensure_pull_request(
+                full_name=full_name,
+                head_branch=branch_name,
+                base_branch=repo_spec.default_branch,
+                title=pr_title,
+                body=body,
+                token=token,
+            )
+
         pr_results.append(
             PullRequestResult(
                 repository_id=repo_spec.repository_id,
@@ -399,21 +482,43 @@ async def run_compliance_pipeline_impl(
         pipeline_phase="initial_compliance",
         backend_client=backend_client,
     ) as usage_tracker:
-        set_stage(tracker, "fetching_circular", payload.s3_object_key)
-        circular_path = await download_circular(
-            payload.s3_object_key, settings.circulars_dir
-        )
+        set_stage(tracker, "fetching_circular")
+        async with pipeline_step(
+            "document_download_failed",
+            "Could not download the circular document for analysis.",
+            internal_prefix="Failed downloading circular document",
+        ):
+            circular_path = await download_circular(
+                payload.s3_object_key, settings.circulars_dir
+            )
 
         set_stage(tracker, "interpreting_circular")
         parsed = await checkpoints.load("01_parsed_circular", ParsedCircular)
         if parsed is None:
-            circular_md = await load_circular_markdown(circular_path)
-            parsed = await interp.run(
-                circular_text=circular_md,
-                circular_title=payload.circular_title,
-                regulator=payload.regulator,
-                reference_number=payload.reference_number,
-            )
+            async with pipeline_step(
+                "document_parse_failed",
+                "Could not extract readable text from the circular document.",
+                internal_prefix="Failed extracting circular document",
+                non_retryable=True,
+            ):
+                circular_md = await load_circular_markdown(circular_path)
+            if not circular_md.strip():
+                raise_pipeline_error(
+                    "document_parse_failed",
+                    "The circular document did not contain extractable text.",
+                    non_retryable=True,
+                )
+            async with pipeline_step(
+                "circular_interpretation_failed",
+                "Failed to parse regulatory obligations from the circular.",
+                internal_prefix="Circular interpretation failed",
+            ):
+                parsed = await interp.run(
+                    circular_text=circular_md,
+                    circular_title=payload.circular_title,
+                    regulator=payload.regulator,
+                    reference_number=payload.reference_number,
+                )
             await checkpoints.save("01_parsed_circular", parsed)
             await usage_tracker.flush(backend_client)
         parsed = parsed.with_metadata(
@@ -425,11 +530,16 @@ async def run_compliance_pipeline_impl(
         set_stage(tracker, "mapping_obligations")
         spec = await checkpoints.load("02_implementation_spec", ImplementationSpec)
         if spec is None:
-            mcp_servers = await backend_client.get_mcp_servers()
-            spec = await mapper.run(
-                parsed=parsed,
-                mcp_servers=mcp_servers,
-            )
+            async with pipeline_step(
+                "policy_mapping_failed",
+                "Failed to map circular obligations against bank policies.",
+                internal_prefix="Policy mapping failed",
+            ):
+                mcp_servers = await backend_client.get_mcp_servers()
+                spec = await mapper.run(
+                    parsed=parsed,
+                    mcp_servers=mcp_servers,
+                )
             await checkpoints.save("02_implementation_spec", spec)
             await usage_tracker.flush(backend_client)
 
@@ -438,6 +548,7 @@ async def run_compliance_pipeline_impl(
             title=parsed.title,
             reference_number=parsed.reference_number,
         )
+        repo_by_name = {r.full_name: r for r in payload.repositories}
         set_stage(tracker, "preparing_repositories")
         repo_dirs = await _prepare_repositories(
             payload.repositories,
@@ -450,6 +561,7 @@ async def run_compliance_pipeline_impl(
             parsed=parsed,
             spec=spec,
             repo_dirs=repo_dirs,
+            repo_by_name=repo_by_name,
             runner=runner,
             verifier=verifier,
             git=git,
@@ -465,8 +577,10 @@ async def run_compliance_pipeline_impl(
             1 for m in spec.mappings if m.parameter_proposal is not None
         )
         if not modified_repos and proposal_count == 0:
-            raise RuntimeError(
-                "Coding agent completed without producing repository changes or parameter proposals."
+            raise_pipeline_error(
+                "no_changes_produced",
+                "Analysis completed without producing repository changes or parameter proposals.",
+                non_retryable=True,
             )
 
         modified_verifications = [ver for _, _, ver in modified_repos]
@@ -475,7 +589,7 @@ async def run_compliance_pipeline_impl(
             set_stage(tracker, "pushing_and_opening_prs")
             pr_results = await _open_pull_requests(
                 modified_repos=modified_repos,
-                repo_by_name={r.full_name: r for r in payload.repositories},
+                repo_by_name=repo_by_name,
                 branch_name=branch_name,
                 parsed=parsed,
                 spec=spec,
@@ -484,11 +598,17 @@ async def run_compliance_pipeline_impl(
                 git=git,
                 github=github,
             )
-        await _write_and_upload_report(
-            circular_id=payload.circular_id,
-            team_id=_extract_team_id(payload.s3_object_key),
-            parsed=parsed,
-            spec=spec,
-            verifications=modified_verifications,
-        )
+        async with pipeline_step(
+            "report_upload_failed",
+            "Failed to save the generated compliance report.",
+            internal_prefix="Compliance report upload failed",
+            opened_prs=pr_results,
+        ):
+            await _write_and_upload_report(
+                circular_id=payload.circular_id,
+                team_id=_extract_team_id(payload.s3_object_key),
+                parsed=parsed,
+                spec=spec,
+                verifications=modified_verifications,
+            )
         return pr_results

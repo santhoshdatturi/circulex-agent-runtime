@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from temporalio.exceptions import ApplicationError
+import httpx
 
 from runtime.agents.box_runner import run_goose_step
 from runtime.agents.coding_runner import (
@@ -16,13 +16,19 @@ from runtime.agents.verification_runner import (
 )
 from runtime.config import settings
 from runtime.infra.backend_client import BackendSandboxClient, get_backend_client
-from runtime.infra.git_ops import GitOpsClient
+from runtime.infra.git_ops import GitCommandError, GitOpsClient
 from runtime.infra.github_pr import GitHubPrClient
 from runtime.infra.usage_tracker import track_pipeline_usage
 from runtime.pipeline.check_detector import detect_default_check_commands
 from runtime.pipeline.commit_message import (
     load_commit_messages,
     resolve_feedback_commit_message,
+)
+from runtime.pipeline.errors import (
+    build_pipeline_error,
+    build_repo_failure,
+    raise_pipeline_error,
+    repo_pipeline_step,
 )
 from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import (
@@ -77,7 +83,16 @@ async def _run_feedback_verification(
             detected_commands=detected_commands,
             previous_failures=previous_failures,
         )
-        await run_goose_step(runner, task_md, agent_label="Coding agent")
+        async with repo_pipeline_step(
+            "pr_feedback_failed",
+            (
+                f"Automated code generation failed while applying PR feedback on "
+                f"{payload.repository_full_name}."
+            ),
+            full_name=payload.repository_full_name,
+            internal_prefix=f"Coding agent failed during PR feedback ({attempt})",
+        ):
+            await run_goose_step(runner, task_md, agent_label="Coding agent")
 
         set_stage(
             tracker,
@@ -102,13 +117,22 @@ async def _run_feedback_verification(
             "verifying_feedback_code",
             f"{payload.repository_full_name} (attempt={attempt})",
         )
-        verdict = await run_verification_audit(
-            verifier,
-            render_verify_feedback_task_markdown(
-                payload,
-                verification=verification,
+        async with repo_pipeline_step(
+            "pr_feedback_failed",
+            (
+                f"Automated verification audit failed while checking PR feedback on "
+                f"{payload.repository_full_name}."
             ),
-        )
+            full_name=payload.repository_full_name,
+            internal_prefix=f"Verification audit failed during PR feedback ({attempt})",
+        ):
+            verdict = await run_verification_audit(
+                verifier,
+                render_verify_feedback_task_markdown(
+                    payload,
+                    verification=verification,
+                ),
+            )
         if verdict.passed:
             comment_md = load_repo_pr_comment_markdown(payload.repository_full_name)
             return verification, comment_md
@@ -119,10 +143,26 @@ async def _run_feedback_verification(
         previous_failures or "Repository verification checks failed.",
         _MAX_ERROR_DETAIL_CHARS,
     )
-    raise ApplicationError(
-        f"Verification failed after applying PR feedback on "
-        f"{payload.repository_full_name}:\n{detail}",
+    safe_msg = (
+        f"Could not apply PR review feedback on {payload.repository_full_name}: "
+        "automated verification checks failed."
+    )
+    raise build_pipeline_error(
+        "pr_feedback_failed",
+        safe_msg,
+        internal_message=(
+            f"Verification failed after applying PR feedback on "
+            f"{payload.repository_full_name}:\n{detail}"
+        ),
         non_retryable=True,
+        failed_repos=[
+            build_repo_failure(
+                repository_id="",
+                full_name=payload.repository_full_name,
+                error_code="pr_feedback_failed",
+                error_message=safe_msg,
+            )
+        ],
     )
 
 
@@ -149,27 +189,53 @@ async def apply_pr_feedback_impl(
     ):
         branch_name = payload.branch_name.strip()
         if not branch_name:
-            raise ApplicationError(
-                "Missing `branch_name` in ApplyPrFeedbackInput.",
+            safe_msg = (
+                f"Could not apply PR review feedback on {payload.repository_full_name}: "
+                "pull request branch metadata is unavailable."
+            )
+            raise_pipeline_error(
+                "pr_feedback_failed",
+                safe_msg,
+                internal_message="Missing `branch_name` in ApplyPrFeedbackInput.",
                 non_retryable=True,
+                failed_repos=[
+                    build_repo_failure(
+                        repository_id="",
+                        full_name=payload.repository_full_name,
+                        error_code="pr_feedback_failed",
+                        error_message=safe_msg,
+                    )
+                ],
             )
         set_stage(
             tracker,
             "refreshing_tokens",
             f"{payload.repository_full_name}#{payload.pr_number}",
         )
-        token = await backend_client.get_token_for_repository(
-            payload.repository_full_name
-        )
-
-        repo_dir = await git.clone_or_checkout(
+        async with repo_pipeline_step(
+            "repo_token_unavailable",
+            f"GitHub access token unavailable for {payload.repository_full_name}.",
             full_name=payload.repository_full_name,
-            default_branch=branch_name,
-            branch_name=branch_name,
-            token=token,
-        )
+            catch=(LookupError, httpx.HTTPError),
+        ):
+            token = await backend_client.get_token_for_repository(
+                payload.repository_full_name
+            )
 
-        await prepare_repo_toolchain(repo_dir)
+        async with repo_pipeline_step(
+            "repo_clone_failed",
+            f"Could not clone or prepare repository {payload.repository_full_name}.",
+            full_name=payload.repository_full_name,
+            catch=(GitCommandError, OSError, RuntimeError),
+        ):
+            repo_dir = await git.clone_or_checkout(
+                full_name=payload.repository_full_name,
+                default_branch=branch_name,
+                branch_name=branch_name,
+                token=token,
+            )
+            await prepare_repo_toolchain(repo_dir)
+
         detected_commands = detect_default_check_commands(repo_dir)
         verification, pr_comment_md = await _run_feedback_verification(
             payload,
@@ -182,28 +248,46 @@ async def apply_pr_feedback_impl(
         )
 
         if verification.changed_files:
-            token = await backend_client.get_token_for_repository(
-                payload.repository_full_name
-            )
+            async with repo_pipeline_step(
+                "repo_token_unavailable",
+                f"GitHub access token unavailable for {payload.repository_full_name}.",
+                full_name=payload.repository_full_name,
+                catch=(LookupError, httpx.HTTPError),
+            ):
+                token = await backend_client.get_token_for_repository(
+                    payload.repository_full_name
+                )
+
             commit_messages = load_commit_messages()
             commit_msg = resolve_feedback_commit_message(
                 messages=commit_messages,
                 payload=payload,
                 verification=verification,
             )
-            await git.commit_and_push(
-                repo_dir,
-                branch_name=branch_name,
-                message=commit_msg.format(),
-                token=token,
-            )
+            async with repo_pipeline_step(
+                "git_push_failed",
+                f"Failed to push PR feedback changes to {payload.repository_full_name}.",
+                full_name=payload.repository_full_name,
+                catch=(GitCommandError, OSError, RuntimeError),
+            ):
+                await git.commit_and_push(
+                    repo_dir,
+                    branch_name=branch_name,
+                    message=commit_msg.format(),
+                    token=token,
+                )
             comment_body = pr_comment_md or _format_fallback_pr_comment(
                 commit_msg=commit_msg,
                 verification=verification,
             )
-            await github.post_pr_comment(
+            async with repo_pipeline_step(
+                "pr_feedback_failed",
+                f"Changes pushed, but failed to post status comment on PR #{payload.pr_number}.",
                 full_name=payload.repository_full_name,
-                pr_number=payload.pr_number,
-                body=comment_body,
-                token=token,
-            )
+            ):
+                await github.post_pr_comment(
+                    full_name=payload.repository_full_name,
+                    pr_number=payload.pr_number,
+                    body=comment_body,
+                    token=token,
+                )
