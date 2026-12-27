@@ -71,11 +71,7 @@ async def test_interpreter_agent_evals() -> None:
     agent = CircularInterpreterAgent()
 
     async def _run_case(case: Case[Any, Any]) -> str:
-        meta = case.metadata or {}
-        parsed = await agent.run(
-            circular_id=str(meta["circular_id"]),
-            circular_text=str(case.input),
-        )
+        parsed = await agent.run(circular_text=str(case.input))
         return parsed.model_dump_json(indent=2)
 
     judge = build_output_judge(

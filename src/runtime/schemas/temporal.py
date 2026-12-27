@@ -42,6 +42,9 @@ class RunCompliancePipelineInput:
     circular_id: str
     s3_object_key: str
     repositories: list[TargetRepositorySpec] = field(default_factory=list)
+    circular_title: str = ""
+    regulator: str | None = None
+    reference_number: str | None = None
 
 
 @dataclass
@@ -53,6 +56,7 @@ class ApplyPrFeedbackInput:
     repository_full_name: str
     pr_number: int
     feedback: str
+    branch_name: str = ""
 
 
 class ScopedGitHubToken(BaseModel):

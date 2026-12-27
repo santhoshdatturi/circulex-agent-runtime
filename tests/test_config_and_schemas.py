@@ -74,10 +74,13 @@ def test_temporal_contracts_match_backend_fields() -> None:
         circular_id="circ-123",
         s3_object_key="circulars/team-1/circ.pdf",
         repositories=[repo],
+        circular_title="AML Cash Limit",
+        regulator="RBI",
+        reference_number="RBI/2026/01",
     )
     pr_out = PullRequestResult(
         repository_id="repo-1",
-        branch_name="circulex/circ-123",
+        branch_name="circulex/rbi-2026-01-aml-cash-limit-circ123",
         pr_number=17,
         pr_url="https://github.com/bank-org/core-rules/pull/17",
     )
@@ -87,11 +90,14 @@ def test_temporal_contracts_match_backend_fields() -> None:
         repository_full_name="bank-org/core-rules",
         pr_number=17,
         feedback="Please update threshold check.",
+        branch_name="circulex/rbi-2026-01-aml-cash-limit-circ123",
     )
 
     assert pipeline_in.repositories[0].full_name == "bank-org/core-rules"
+    assert pipeline_in.circular_title == "AML Cash Limit"
     assert pr_out.pr_number == 17
     assert feedback_in.pr_number == 17
+    assert feedback_in.branch_name == "circulex/rbi-2026-01-aml-cash-limit-circ123"
 
 
 def test_repo_task_spec_normalizes_unsplit_check_commands() -> None:

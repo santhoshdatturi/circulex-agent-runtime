@@ -24,6 +24,9 @@ def normalize_command_argv(command: Sequence[str] | str) -> list[str]:
     return tokens
 
 
+DEFAULT_CIRCULAR_TITLE = "Regulatory Compliance Update"
+
+
 class RegulatoryClause(BaseModel):
     """Single actionable clause extracted from a regulatory circular."""
 
@@ -38,11 +41,51 @@ class RegulatoryClause(BaseModel):
 class ParsedCircular(BaseModel):
     """Structured representation of a regulatory circular."""
 
-    circular_id: str
     title: str
     regulator: str | None = None
+    reference_number: str | None = None
     summary: str
     clauses: list[RegulatoryClause] = Field(default_factory=list)
+
+    @property
+    def display_title(self) -> str:
+        """Non-empty human-readable circular title with canonical fallback."""
+        return self.title.strip() or DEFAULT_CIRCULAR_TITLE
+
+    @property
+    def formatted_reference(self) -> str:
+        """Combined regulator and reference number label, or empty if neither is set."""
+        parts = [
+            part.strip()
+            for part in (self.regulator, self.reference_number)
+            if part and part.strip()
+        ]
+        return " / ".join(parts)
+
+    def with_metadata(
+        self,
+        *,
+        title: str = "",
+        regulator: str | None = None,
+        reference_number: str | None = None,
+    ) -> "ParsedCircular":
+        """Overlay explicit circular metadata onto parsed fields when non-empty."""
+        resolved_title = title.strip() or self.title.strip()
+        resolved_regulator = (
+            regulator.strip() if regulator and regulator.strip() else self.regulator
+        )
+        resolved_ref = (
+            reference_number.strip()
+            if reference_number and reference_number.strip()
+            else self.reference_number
+        )
+        return self.model_copy(
+            update={
+                "title": resolved_title,
+                "regulator": resolved_regulator,
+                "reference_number": resolved_ref,
+            }
+        )
 
 
 class ParameterProposal(BaseModel):
@@ -78,7 +121,6 @@ class PolicyMappingSpec(BaseModel):
     `PolicyMapperAgent` (decoupled from repository files, tests, and check commands).
     """
 
-    circular_id: str
     mappings: list[ObligationMapping] = Field(default_factory=list)
     impact_analysis: str = ""
 

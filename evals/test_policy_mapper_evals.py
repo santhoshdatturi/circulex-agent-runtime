@@ -35,8 +35,8 @@ def _load_mapper_case(
         (case_dir / "expected_clauses.json").read_text(encoding="utf-8")
     )
 
+    del expected_clauses
     parsed = ParsedCircular(
-        circular_id=expected_clauses["circular_id"],
         title=title,
         regulator=regulator,
         summary=summary,

@@ -1,4 +1,8 @@
-from runtime.schemas.compliance import ObligationMapping, RegulatoryClause
+from runtime.schemas.compliance import (
+    ObligationMapping,
+    ParameterProposal,
+    RegulatoryClause,
+)
 from runtime.schemas.reports import VerificationResult
 
 
@@ -19,6 +23,13 @@ def format_clauses_markdown(clauses: list[RegulatoryClause]) -> str:
     )
 
 
+def format_parameter_values(proposal: ParameterProposal) -> tuple[str, str, str]:
+    """Return `(location, current_with_unit, proposed_with_unit)` for display."""
+    unit = f" {proposal.unit}" if proposal.unit else ""
+    location = proposal.service_or_table or proposal.policy_id
+    return location, f"{proposal.current_value}{unit}", f"{proposal.proposed_value}{unit}"
+
+
 def format_obligation_mappings_markdown(
     mappings: list[ObligationMapping],
     *,
@@ -33,11 +44,11 @@ def format_obligation_mappings_markdown(
         )
         if m.parameter_proposal is not None:
             p = m.parameter_proposal
-            unit = f" {p.unit}" if p.unit else ""
+            location, current_val, proposed_val = format_parameter_values(p)
             line += (
                 f"\n  - {parameter_label}: "
-                f"`{p.parameter_key}` ({p.service_or_table or p.policy_id}): "
-                f"`{p.current_value}{unit}` -> `{p.proposed_value}{unit}`"
+                f"`{p.parameter_key}` ({location}): "
+                f"`{current_val}` -> `{proposed_val}`"
             )
         lines.append(line)
     return "\n".join(lines) or "(none)"

@@ -81,7 +81,6 @@ def test_coding_runner_strips_outer_secrets_and_renders_global_task(
     ) == ("https://proxy.example.com", "v1/chat/completions")
 
     parsed = ParsedCircular(
-        circular_id="circ-123",
         title="Threshold Update",
         summary="Update threshold.",
         clauses=[
@@ -94,7 +93,6 @@ def test_coding_runner_strips_outer_secrets_and_renders_global_task(
         ],
     )
     spec = ImplementationSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="3.1",

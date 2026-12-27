@@ -33,7 +33,6 @@ from runtime.schemas.reports import (
 def test_interpreter_extraction_evaluator_passes_and_catches_gaps() -> None:
     evaluator = InterpreterExtractionEvaluator()
     good_parsed = ParsedCircular(
-        circular_id="circ-1",
         title="Threshold Update",
         regulator="RBI",
         summary="Lower threshold to INR 50,000 effective 2026-10-01.",
@@ -61,7 +60,6 @@ def test_interpreter_extraction_evaluator_passes_and_catches_gaps() -> None:
     assert res_good[0].score == 1.0
 
     bad_parsed = ParsedCircular(
-        circular_id="circ-1",
         title="Threshold Update",
         summary="Updated rules.",
         clauses=[
@@ -102,7 +100,6 @@ def test_policy_mapper_evaluator_checks_isolation_and_mcp_grounding() -> None:
     }
 
     good_spec = ImplementationSpec(
-        circular_id="circ-1",
         mappings=[
             ObligationMapping(
                 clause_id="3.1",
@@ -324,7 +321,6 @@ async def test_mcp_replay_server_and_eval_runner_persist_report(
 
     async def _fake_task(_case: Case[Any, Any]) -> ParsedCircular:
         return ParsedCircular(
-            circular_id="sebi-1",
             title="Margin SLA",
             regulator="SEBI",
             summary="Tighten SLA from 15 to 10 minutes.",

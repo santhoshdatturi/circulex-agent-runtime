@@ -104,7 +104,6 @@ async def test_strands_agents_record_usage_into_tracker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     expected_parsed = ParsedCircular(
-        circular_id="circ-u1",
         title="Usage Test",
         summary="Summary",
         clauses=[
@@ -117,7 +116,6 @@ async def test_strands_agents_record_usage_into_tracker(
         ],
     )
     expected_mapping = PolicyMappingSpec(
-        circular_id="circ-u1",
         mappings=[
             ObligationMapping(
                 clause_id="1",
@@ -182,7 +180,6 @@ async def test_strands_agents_record_usage_into_tracker(
     )
 
     parsed = await CircularInterpreterAgent(model=model_extract).run(
-        circular_id="circ-u1",
         circular_text="# Heading\nText",
         usage_tracker=tracker,
     )
@@ -378,16 +375,13 @@ async def test_compliance_pipeline_flushes_usage_on_completion(
             input_tokens=100,
             output_tokens=50,
         )
-        return ParsedCircular(
-            circular_id="circ-pipe", title="T", summary="S", clauses=[]
-        )
+        return ParsedCircular(title="T", summary="S", clauses=[])
 
     interp = MagicMock()
     interp.run = AsyncMock(side_effect=_fake_interp)
     mapper = MagicMock()
     mapper.run = AsyncMock(
         return_value=ImplementationSpec(
-            circular_id="circ-pipe",
             mappings=[
                 ObligationMapping(
                     clause_id="1",

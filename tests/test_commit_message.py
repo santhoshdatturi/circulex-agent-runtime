@@ -83,7 +83,6 @@ def test_load_and_clear_commit_messages(
 
 def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None:
     parsed = ParsedCircular(
-        circular_id="circ-123",
         title="Cash Reporting Limit Update",
         summary="Lower cash reporting threshold to 50,000 INR.",
         clauses=[
@@ -102,7 +101,6 @@ def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None
         changed_files=["rules/limits.py", "tests/test_limits.py"],
     )
     spec = ImplementationSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="3.1",
@@ -123,29 +121,60 @@ def test_resolve_compliance_commit_message_uses_agent_or_rich_fallback() -> None
         },
         repo_full_name="bank-org/core-rules",
         allow_default=True,
-        circular_id="circ-123",
         parsed=parsed,
         verification=verification,
         spec=spec,
     )
     assert resolved_from_agent.subject == "feat(limits): lower TXN_LIMIT to 50,000"
-    assert "TXN_LIMIT (Clause 3.1): 100_000 -> 50_000" in resolved_from_agent.body
-    assert "Circular: circ-123" in resolved_from_agent.body
+    assert (
+        "- Update TXN_LIMIT (100_000 -> 50_000) for Clause 3.1."
+        in resolved_from_agent.body
+    )
+    assert "- Modify rules/limits.py, tests/test_limits.py." in resolved_from_agent.body
+    assert "circ-123" not in resolved_from_agent.format()
 
-    # 2. Missing agent message falls back to spec-derived Conventional Commit + body
+    # 2. Missing agent message falls back to spec-derived Conventional Commit + bulleted body
     fallback = resolve_compliance_commit_message(
         messages={},
         repo_full_name="bank-org/core-rules",
         allow_default=True,
-        circular_id="circ-123",
         parsed=parsed,
         verification=verification,
         spec=spec,
     )
-    assert fallback.subject.startswith("feat(compliance): ")
-    assert "TXN_LIMIT" in fallback.subject
-    assert "Lower cash reporting threshold to 50,000 INR." in fallback.body
-    assert "Files: rules/limits.py, tests/test_limits.py" in fallback.body
+    assert fallback.subject == "feat(compliance): update TXN_LIMIT"
+    assert "- Update TXN_LIMIT (100_000 -> 50_000) for Clause 3.1." in fallback.body
+    assert "- Modify rules/limits.py, tests/test_limits.py." in fallback.body
+    assert "circ-123" not in fallback.format()
+
+    # 3. No mappings with title -> implement {title}; without title -> generic friendly subject
+    title_fallback = resolve_compliance_commit_message(
+        messages={},
+        repo_full_name="bank-org/core-rules",
+        allow_default=True,
+        parsed=parsed,
+        verification=verification,
+        spec=None,
+    )
+    assert (
+        title_fallback.subject
+        == "feat(compliance): implement Cash Reporting Limit Update"
+    )
+
+    untitled_fallback = resolve_compliance_commit_message(
+        messages={},
+        repo_full_name="bank-org/core-rules",
+        allow_default=True,
+        parsed=ParsedCircular(title="", summary="Line one\nline two"),
+        verification=verification,
+        spec=None,
+    )
+    assert (
+        untitled_fallback.subject
+        == "feat(compliance): apply regulatory compliance update"
+    )
+    assert "- Line one line two" in untitled_fallback.body
+    assert "circ-123" not in untitled_fallback.format()
 
 
 def test_resolve_feedback_commit_message_fallback() -> None:
@@ -155,6 +184,7 @@ def test_resolve_feedback_commit_message_fallback() -> None:
         repository_full_name="bank-org/core-rules",
         pr_number=42,
         feedback="Add boundary test for exactly 50,000 INR.",
+        branch_name="circulex/cash-reporting-limit-update-circ123",
     )
     verification = VerificationResult(
         repo_full_name="bank-org/core-rules",
@@ -168,6 +198,9 @@ def test_resolve_feedback_commit_message_fallback() -> None:
         verification=verification,
     )
     assert resolved.subject == "fix(compliance): address PR #42 review feedback"
-    assert "Add boundary test for exactly 50,000 INR." in resolved.body
-    assert "Files: tests/test_limits.py" in resolved.body
-    assert "Circular: circ-123" in resolved.body
+    assert (
+        "- Address PR #42 review feedback: Add boundary test for exactly 50,000 INR."
+        in resolved.body
+    )
+    assert "- Modify tests/test_limits.py." in resolved.body
+    assert "circ-123" not in resolved.format()

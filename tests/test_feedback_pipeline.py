@@ -147,6 +147,7 @@ async def test_feedback_pipeline_retries_verification_and_reports_detailed_failu
         repository_full_name="santhoshdatturi/core-rules",
         pr_number=1,
         feedback="Make the tests more robust",
+        branch_name="circulex/threshold-update-circ123",
     )
     await fb_module.apply_pr_feedback_impl(
         payload,
@@ -160,13 +161,19 @@ async def test_feedback_pipeline_retries_verification_and_reports_detailed_failu
     assert len(prompts) == 2
     assert "`uv run pytest`" in prompts[0]
     assert ".circulex/commit_messages.json" not in prompts[0]
+    assert "circ-123" not in prompts[0]
     assert "AssertionError: expected 200" in prompts[1]
+    assert (
+        git_ops.clone_or_checkout.call_args.kwargs["branch_name"]
+        == "circulex/threshold-update-circ123"
+    )
     git_ops.commit_and_push.assert_awaited_once()
     feedback_commit_msg = git_ops.commit_and_push.call_args.kwargs["message"]
     assert feedback_commit_msg.startswith(
         "fix(compliance): address PR #1 review feedback\n\n"
     )
     assert "Make the tests more robust" in feedback_commit_msg
+    assert "circ-123" not in feedback_commit_msg
     pr_client.post_pr_comment.assert_awaited_once()
     posted_comment = pr_client.post_pr_comment.call_args.kwargs["body"]
     assert "Added boundary assertions in `tests/test_rules.py`" in posted_comment
@@ -288,6 +295,7 @@ async def test_feedback_pipeline_retries_on_verifier_test_tampering_rejection(
         repository_full_name="santhoshdatturi/core-rules",
         pr_number=1,
         feedback="Fix threshold edge case",
+        branch_name="circulex/threshold-update-circ123",
     )
     await fb_module.apply_pr_feedback_impl(
         payload,
@@ -305,3 +313,20 @@ async def test_feedback_pipeline_retries_on_verifier_test_tampering_rejection(
     fallback_comment = pr_client.post_pr_comment.call_args.kwargs["body"]
     assert "### Changes Applied" in fallback_comment
     assert "### Verification" in fallback_comment
+
+    with pytest.raises(ApplicationError, match="branch_name") as missing_branch_exc:
+        await fb_module.apply_pr_feedback_impl(
+            ApplyPrFeedbackInput(
+                circular_id="circ-123",
+                team_id="team-1",
+                repository_full_name="santhoshdatturi/core-rules",
+                pr_number=1,
+                feedback="Fix threshold edge case",
+            ),
+            backend=backend,
+            git_ops=git_ops,
+            pr_client=pr_client,
+            coding_runner=runner,
+            verification_runner=verifier,
+        )
+    assert missing_branch_exc.value.non_retryable is True

@@ -21,7 +21,6 @@ async def test_interpreter_and_policy_mapper_return_structured_outputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     expected_parsed = ParsedCircular(
-        circular_id="circ-123",
         title="AML Threshold Update",
         regulator="RBI",
         summary="Lower reporting threshold.",
@@ -35,7 +34,6 @@ async def test_interpreter_and_policy_mapper_return_structured_outputs(
         ],
     )
     expected_mapping = PolicyMappingSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="3.1",
@@ -68,7 +66,8 @@ async def test_interpreter_and_policy_mapper_return_structured_outputs(
             self.kwargs = kwargs
 
         async def invoke_async(self, prompt: str) -> SimpleNamespace:
-            assert "circ-123" in prompt
+            assert "circ-123" not in prompt
+            assert "circ-123" not in str(self.kwargs.get("system_prompt", ""))
             return SimpleNamespace(structured_output=expected_parsed)
 
     class _FakeMapperAgent:
@@ -77,6 +76,8 @@ async def test_interpreter_and_policy_mapper_return_structured_outputs(
 
         async def invoke_async(self, prompt: str) -> SimpleNamespace:
             assert self.kwargs.get("structured_output_model") is PolicyMappingSpec
+            assert "circ-123" not in prompt
+            assert "circ-123" not in str(self.kwargs.get("system_prompt", ""))
             assert "3.1" in prompt
             return SimpleNamespace(structured_output=expected_mapping)
 
@@ -88,7 +89,7 @@ async def test_interpreter_and_policy_mapper_return_structured_outputs(
         model_id="test-model",
     )
     parsed = await CircularInterpreterAgent(model=dummy_model).run(
-        circular_id="circ-123", circular_text="Clause 3.1: threshold 50,000"
+        circular_text="Clause 3.1: threshold 50,000"
     )
     assert parsed == expected_parsed
 

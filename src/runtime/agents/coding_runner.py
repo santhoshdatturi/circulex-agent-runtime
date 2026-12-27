@@ -14,7 +14,11 @@ from runtime.prompts.formatting import (
     format_obligation_mappings_markdown,
 )
 from runtime.prompts.registry import PromptRegistry
-from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
+from runtime.schemas.compliance import (
+    DEFAULT_CIRCULAR_TITLE,
+    ImplementationSpec,
+    ParsedCircular,
+)
 from runtime.schemas.temporal import ApplyPrFeedbackInput
 
 format_coding_agent_failure = format_goose_agent_failure
@@ -78,8 +82,11 @@ def render_global_task_markdown(
     for task in spec.repo_tasks:
         summary_parts.append(f"**{task.repository_full_name}**: {task.summary}")
 
+    circular_title = (
+        parsed.display_title if parsed is not None else DEFAULT_CIRCULAR_TITLE
+    )
     return template.render(
-        circular_id=spec.circular_id,
+        circular_title=circular_title,
         repository_full_name=repo_names,
         summary="\n\n".join(summary_parts) or "(see mapped obligations below)",
         clause_references=clauses_text,
@@ -107,7 +114,6 @@ def render_feedback_task_markdown(
         else "Update/add tests covering the feedback if automated tests exist in the repository."
     )
     return template.render(
-        circular_id=payload.circular_id,
         repository_full_name=payload.repository_full_name,
         repo_dir_name=repo_dir_name(payload.repository_full_name),
         pr_number=payload.pr_number,

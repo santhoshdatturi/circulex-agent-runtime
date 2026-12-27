@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +53,39 @@ def _extract_team_id(s3_object_key: str) -> str:
     return "unknown-team"
 
 
+def build_circular_branch_name(
+    *,
+    circular_id: str,
+    title: str,
+    reference_number: str | None = None,
+) -> str:
+    """Build a human-readable, collision-safe feature branch name for a circular."""
+    clean_title = title.strip()
+    clean_ref = (reference_number or "").strip()
+    label_parts = (
+        [clean_ref, clean_title]
+        if clean_ref and clean_ref.lower() not in clean_title.lower()
+        else [clean_title or clean_ref]
+    )
+    raw_label = " ".join(part for part in label_parts if part)
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_label.lower()).strip("-")
+    if len(slug) > 48:
+        slug = slug[:48].rstrip("-")
+    if not slug:
+        slug = "regulatory-update"
+    short_id = re.sub(r"[^a-z0-9]", "", circular_id.lower())[:8]
+    return f"circulex/{slug}-{short_id}" if short_id else f"circulex/{slug}"
+
+
+def format_pr_title(parsed: ParsedCircular) -> str:
+    """Format a clear PR title using reference number (when available) and circular title."""
+    title = parsed.display_title
+    ref = (parsed.reference_number or "").strip()
+    if ref and ref.lower() not in title.lower():
+        return f"[Circulex] {ref}: {title}"
+    return f"[Circulex] {title}"
+
+
 def format_fallback_pr_body(
     *,
     parsed: ParsedCircular,
@@ -76,9 +110,15 @@ def format_fallback_pr_body(
     )
 
     checks_md = format_deterministic_checks_markdown(verification)
+    ref_line = (
+        f"**Reference:** {parsed.formatted_reference}\n\n"
+        if parsed.formatted_reference
+        else ""
+    )
 
     return (
-        f"## Regulatory Circular: {parsed.title}\n\n"
+        f"## Regulatory Circular: {parsed.display_title}\n\n"
+        f"{ref_line}"
         f"{parsed.summary}\n\n"
         f"### Clause References\n{clauses_md or '- (none)'}\n\n"
         f"### Obligation & Policy Mapping\n{mappings_md or '- (none)'}\n\n"
@@ -191,7 +231,6 @@ async def _open_pull_requests(
     *,
     modified_repos: list[tuple[str, Path, VerificationResult]],
     repo_by_name: dict[str, TargetRepositorySpec],
-    circular_id: str,
     branch_name: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
@@ -203,6 +242,7 @@ async def _open_pull_requests(
     pr_results: list[PullRequestResult] = []
     commit_messages = load_commit_messages()
     allow_default = len(modified_repos) == 1
+    pr_title = format_pr_title(parsed)
     for full_name, repo_dir, ver in modified_repos:
         repo_spec = repo_by_name[full_name]
         token = await backend_client.get_token_for_repository(full_name)
@@ -210,7 +250,6 @@ async def _open_pull_requests(
             messages=commit_messages,
             repo_full_name=full_name,
             allow_default=allow_default,
-            circular_id=circular_id,
             parsed=parsed,
             verification=ver,
             spec=spec,
@@ -230,7 +269,7 @@ async def _open_pull_requests(
             full_name=full_name,
             head_branch=branch_name,
             base_branch=repo_spec.default_branch,
-            title=f"[Circulex] {parsed.title}",
+            title=pr_title,
             body=body,
             token=token,
         )
@@ -370,11 +409,18 @@ async def run_compliance_pipeline_impl(
         if parsed is None:
             circular_md = await load_circular_markdown(circular_path)
             parsed = await interp.run(
-                circular_id=payload.circular_id,
                 circular_text=circular_md,
+                circular_title=payload.circular_title,
+                regulator=payload.regulator,
+                reference_number=payload.reference_number,
             )
             await checkpoints.save("01_parsed_circular", parsed)
             await usage_tracker.flush(backend_client)
+        parsed = parsed.with_metadata(
+            title=payload.circular_title,
+            regulator=payload.regulator,
+            reference_number=payload.reference_number,
+        )
 
         set_stage(tracker, "mapping_obligations")
         spec = await checkpoints.load("02_implementation_spec", ImplementationSpec)
@@ -387,7 +433,11 @@ async def run_compliance_pipeline_impl(
             await checkpoints.save("02_implementation_spec", spec)
             await usage_tracker.flush(backend_client)
 
-        branch_name = f"circulex/{payload.circular_id}"
+        branch_name = build_circular_branch_name(
+            circular_id=payload.circular_id,
+            title=parsed.title,
+            reference_number=parsed.reference_number,
+        )
         set_stage(tracker, "preparing_repositories")
         repo_dirs = await _prepare_repositories(
             payload.repositories,
@@ -426,7 +476,6 @@ async def run_compliance_pipeline_impl(
             pr_results = await _open_pull_requests(
                 modified_repos=modified_repos,
                 repo_by_name={r.full_name: r for r in payload.repositories},
-                circular_id=payload.circular_id,
                 branch_name=branch_name,
                 parsed=parsed,
                 spec=spec,

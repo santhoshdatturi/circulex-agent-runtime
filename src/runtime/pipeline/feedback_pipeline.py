@@ -147,7 +147,12 @@ async def apply_pr_feedback_impl(
         pipeline_phase="pr_feedback",
         backend_client=backend_client,
     ):
-        branch_name = f"circulex/{payload.circular_id}"
+        branch_name = payload.branch_name.strip()
+        if not branch_name:
+            raise ApplicationError(
+                "Missing `branch_name` in ApplyPrFeedbackInput.",
+                non_retryable=True,
+            )
         set_stage(
             tracker,
             "refreshing_tokens",

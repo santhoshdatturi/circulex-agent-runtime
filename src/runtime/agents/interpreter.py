@@ -26,12 +26,14 @@ class CircularInterpreterAgent:
     async def run(
         self,
         *,
-        circular_id: str,
         circular_text: str,
+        circular_title: str = "",
+        regulator: str | None = None,
+        reference_number: str | None = None,
         usage_tracker: UsageTracker | None = None,
     ) -> ParsedCircular:
         template = self._registry.load("interpreter")
-        system_prompt = template.render(circular_id=circular_id)
+        system_prompt = template.render()
         model = (
             self._model
             if self._model is not None
@@ -41,6 +43,19 @@ class CircularInterpreterAgent:
         merged_clauses: dict[str, RegulatoryClause] = {}
         first_parsed: ParsedCircular | None = None
 
+        hint_parts = [
+            f"{label}: {cleaned}"
+            for label, raw in (
+                ("Title", circular_title),
+                ("Regulator", regulator),
+                ("Reference", reference_number),
+            )
+            if raw and (cleaned := raw.strip())
+        ]
+        hint_block = (
+            f"Known metadata ({'; '.join(hint_parts)}).\n" if hint_parts else ""
+        )
+
         for idx, chunk in enumerate(chunks, start=1):
             agent = Agent(
                 model=model,
@@ -49,8 +64,8 @@ class CircularInterpreterAgent:
                 callback_handler=None,
             )
             result = await agent.invoke_async(
-                f"Parse regulatory circular `{circular_id}` "
-                f"(part {idx}/{len(chunks)}):\n\n{chunk}"
+                f"Parse the regulatory circular (part {idx}/{len(chunks)}):\n"
+                f"{hint_block}\n{chunk}"
             )
             record_strands_usage(
                 stage="interpreter",
@@ -73,10 +88,10 @@ class CircularInterpreterAgent:
             raise RuntimeError(
                 "CircularInterpreterAgent received no document chunks to parse."
             )
-        return ParsedCircular(
-            circular_id=circular_id,
-            title=first_parsed.title,
-            regulator=first_parsed.regulator,
-            summary=first_parsed.summary,
-            clauses=list(merged_clauses.values()),
+        return first_parsed.model_copy(
+            update={"clauses": list(merged_clauses.values())}
+        ).with_metadata(
+            title=circular_title,
+            regulator=regulator,
+            reference_number=reference_number,
         )

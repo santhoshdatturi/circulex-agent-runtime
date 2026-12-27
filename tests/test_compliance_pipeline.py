@@ -83,7 +83,6 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
 
     parsed = ParsedCircular(
-        circular_id="circ-123",
         title="Threshold Update",
         summary="Update threshold.",
         clauses=[
@@ -96,7 +95,6 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
         ],
     )
     spec = ImplementationSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="3.1",
@@ -192,6 +190,9 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
             TargetRepositorySpec("r1", 1, "bank-org/core-rules", "main", 99),
             TargetRepositorySpec("r2", 2, "bank-org/unchanged-repo", "main", 99),
         ],
+        circular_title="Backend Cash Limit Update",
+        regulator="RBI",
+        reference_number="RBI/2026/42",
     )
 
     results = await cp_module.run_compliance_pipeline_impl(
@@ -208,11 +209,23 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     assert len(results) == 1
     assert results[0].repository_id == "r1"
     assert results[0].pr_number == 77
+    assert (
+        results[0].branch_name
+        == "circulex/rbi-2026-42-backend-cash-limit-update-circ123"
+    )
     assert (settings.state_dir / "01_parsed_circular.json").exists()
     assert (settings.state_dir / "02_implementation_spec.json").exists()
     upload_mock.assert_awaited_once()
     verifier.run.assert_awaited_once()
 
+    assert (
+        pr_client.ensure_pull_request.call_args.kwargs["title"]
+        == "[Circulex] RBI/2026/42: Backend Cash Limit Update"
+    )
+    assert (
+        pr_client.ensure_pull_request.call_args.kwargs["head_branch"]
+        == "circulex/rbi-2026-42-backend-cash-limit-update-circ123"
+    )
     pr_body = pr_client.ensure_pull_request.call_args.kwargs["body"]
     assert "Lowered `TXN_LIMIT` in `rules.py`" in pr_body
     assert "### Changed Values & Parameters" not in pr_body
@@ -259,7 +272,6 @@ async def test_compliance_pipeline_handles_scriptless_repo_and_verifier_retry(
     monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
 
     parsed = ParsedCircular(
-        circular_id="circ-123",
         title="Retention Update",
         summary="Reduce retention to 90 days.",
         clauses=[
@@ -272,7 +284,6 @@ async def test_compliance_pipeline_handles_scriptless_repo_and_verifier_retry(
         ],
     )
     spec = ImplementationSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="2.1",
@@ -420,7 +431,6 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
     monkeypatch.setattr(cp_module, "upload_report_file", upload_mock)
 
     parsed = ParsedCircular(
-        circular_id="circ-123",
         title="UPI Cool-Off Cap",
         summary="Reduce cool-off cap to 25,000 INR.",
         clauses=[
@@ -433,7 +443,6 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
         ],
     )
     spec = ImplementationSpec(
-        circular_id="circ-123",
         mappings=[
             ObligationMapping(
                 clause_id="4.1",
@@ -498,3 +507,26 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
     assert report.parameter_proposals[0]["parameter_key"] == "UPI_NEW_PAYEE_CAP_INR"
     assert report.parameter_proposals[0]["proposed_value"] == "25000"
     assert report.obligation_mappings[1]["parameter_proposal"] is None
+
+
+def test_branch_name_deduplicates_reference_and_fallback_pr_body_handles_empty_title() -> None:
+    assert (
+        cp_module.build_circular_branch_name(
+            circular_id="circ-123",
+            title="RBI/2026/01 Cash Limit Update",
+            reference_number="RBI/2026/01",
+        )
+        == "circulex/rbi-2026-01-cash-limit-update-circ123"
+    )
+    body = cp_module.format_fallback_pr_body(
+        parsed=ParsedCircular(
+            title="",
+            regulator="RBI",
+            reference_number="RBI/2026/01",
+            summary="Lower threshold.",
+        ),
+        spec=ImplementationSpec(),
+        verification=VerificationResult(repo_full_name="org/repo", passed=True),
+    )
+    assert "## Regulatory Circular: Regulatory Compliance Update" in body
+    assert "**Reference:** RBI / RBI/2026/01" in body

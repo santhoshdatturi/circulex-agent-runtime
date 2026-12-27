@@ -204,7 +204,6 @@ async def test_coding_runner_e2e_evals(
             task_md = render_feedback_task_markdown(fb, detected_commands=detected)
         else:
             parsed = ParsedCircular(
-                circular_id="eval-coding-001",
                 title="CTR Payload Field Update",
                 regulator="RBI",
                 summary="Add threshold_currency='INR' to CTR payloads.",
@@ -218,7 +217,6 @@ async def test_coding_runner_e2e_evals(
                 ],
             )
             spec = ImplementationSpec(
-                circular_id="eval-coding-001",
                 mappings=[
                     ObligationMapping(
                         clause_id="3.2",

@@ -53,6 +53,7 @@ class SupervisorAgent:
         verify_fn: VerifyToolFn,
         usage_tracker: UsageTracker | None = None,
     ) -> str:
+        del circular_id
         parsed_holder: dict[str, ParsedCircular] = {}
         spec_holder: dict[str, ImplementationSpec] = {}
 
@@ -60,7 +61,6 @@ class SupervisorAgent:
         async def interpret_circular() -> str:
             """Extract structured regulatory clauses from the circular document."""
             parsed = await self._interpreter.run(
-                circular_id=circular_id,
                 circular_text=circular_text,
                 usage_tracker=usage_tracker,
             )
@@ -95,7 +95,6 @@ class SupervisorAgent:
 
         template = self._registry.load("supervisor")
         system_prompt = template.render(
-            circular_id=circular_id,
             repositories=format_repositories(repositories),
         )
         model = (
@@ -115,7 +114,7 @@ class SupervisorAgent:
             callback_handler=None,
         )
         result = await agent.invoke_async(
-            f"Implement regulatory circular `{circular_id}` across all target repositories."
+            "Implement the regulatory circular across all target repositories."
         )
         record_strands_usage(
             stage="supervisor",

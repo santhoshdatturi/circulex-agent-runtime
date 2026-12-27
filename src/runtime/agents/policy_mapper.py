@@ -37,15 +37,16 @@ class PolicyMapperAgent:
         usage_tracker: UsageTracker | None = None,
     ) -> ImplementationSpec:
         template = self._registry.load("policy_mapper")
-        system_prompt = template.render(circular_id=parsed.circular_id)
+        system_prompt = template.render()
         model = (
             self._model
             if self._model is not None
             else build_model(template.model_tier, temperature=template.temperature)
         )
+        parsed_json = parsed.model_dump_json(indent=2)
         prompt_input = (
             "Map these extracted regulatory clauses to bank policies and write the "
-            f"impact analysis:\n\n{parsed.model_dump_json(indent=2)}"
+            f"impact analysis:\n\n{parsed_json}"
         )
 
         with mcp_tools_session(mcp_servers) as mcp_tools:
@@ -66,16 +67,9 @@ class PolicyMapperAgent:
         )
 
         output = result.structured_output
-        if isinstance(output, ImplementationSpec):
-            return ImplementationSpec(
-                circular_id=output.circular_id,
-                mappings=output.mappings,
-                impact_analysis=output.impact_analysis,
-            )
         if not isinstance(output, PolicyMappingSpec):
             raise RuntimeError("PolicyMapperAgent did not return PolicyMappingSpec.")
         return ImplementationSpec(
-            circular_id=output.circular_id,
             mappings=output.mappings,
             impact_analysis=output.impact_analysis,
         )

@@ -29,16 +29,15 @@ class _StubInterpreter(CircularInterpreterAgent):
     async def run(
         self,
         *,
-        circular_id: str,
         circular_text: str,
+        circular_title: str = "",
+        regulator: str | None = None,
+        reference_number: str | None = None,
         usage_tracker: UsageTracker | None = None,
     ) -> ParsedCircular:
-        del circular_text, usage_tracker
-        self._trace.append(
-            {"tool": "interpret_circular", "args": {"circular_id": circular_id}}
-        )
+        del circular_text, circular_title, regulator, reference_number, usage_tracker
+        self._trace.append({"tool": "interpret_circular", "args": {}})
         return ParsedCircular(
-            circular_id=circular_id,
             title="Cash Reporting Threshold Update",
             regulator="RBI",
             summary="Lower cash reporting threshold to INR 50,000.",
@@ -67,11 +66,8 @@ class _StubPolicyMapper(PolicyMapperAgent):
         usage_tracker: UsageTracker | None = None,
     ) -> ImplementationSpec:
         del mcp_servers, usage_tracker
-        self._trace.append(
-            {"tool": "map_obligations", "args": {"circular_id": parsed.circular_id}}
-        )
+        self._trace.append({"tool": "map_obligations", "args": {}})
         return ImplementationSpec(
-            circular_id=parsed.circular_id,
             mappings=[
                 ObligationMapping(
                     clause_id="3.1",

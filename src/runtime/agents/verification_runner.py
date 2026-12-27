@@ -75,8 +75,8 @@ def render_verify_task_markdown(
         )
 
     return template.render(
-        circular_id=spec.circular_id,
-        circular_title=parsed.title,
+        circular_title=parsed.display_title,
+        circular_reference=parsed.formatted_reference or "(not specified)",
         circular_summary=parsed.summary,
         clause_references=format_clauses_markdown(parsed.clauses),
         obligation_mappings=format_obligation_mappings_markdown(
@@ -112,7 +112,6 @@ def render_verify_feedback_task_markdown(
         f"- **Diff Stat:**\n```text\n{diff_stat}\n```"
     )
     return template.render(
-        circular_id=payload.circular_id,
         repository_full_name=payload.repository_full_name,
         repo_dir_name=repo_dir_name(payload.repository_full_name),
         pr_number=payload.pr_number,

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from runtime.config import settings
 from runtime.infra.git_ops import lookup_by_repo_name
+from runtime.prompts.formatting import format_parameter_values
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
 from runtime.schemas.reports import CommitMessage, VerificationResult
 from runtime.schemas.temporal import ApplyPrFeedbackInput
@@ -157,67 +158,75 @@ def _lookup_repo_commit_message(
     return None
 
 
-def _format_files_line(changed_files: list[str]) -> str:
+def _format_files_bullet(changed_files: list[str]) -> str:
     if not changed_files:
         return ""
     if len(changed_files) <= 6:
-        return f"Files: {', '.join(changed_files)}"
+        return f"- Modify {', '.join(changed_files)}."
     shown = ", ".join(changed_files[:6])
-    return f"Files: {shown} (+{len(changed_files) - 6} more)"
+    return f"- Modify {shown} (+{len(changed_files) - 6} more)."
+
+
+def _single_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def build_compliance_fallback_commit_message(
     *,
-    circular_id: str,
     parsed: ParsedCircular,
     verification: VerificationResult,
     spec: ImplementationSpec | None = None,
 ) -> CommitMessage:
     """Build a Conventional Commit fallback from parsed circular, spec, and diff metadata."""
     mappings = spec.mappings if spec is not None else []
-    if mappings:
-        names = ", ".join(
-            dict.fromkeys(m.bank_policy_ref for m in mappings[:2] if m.bank_policy_ref)
+    clean_title = _single_line(parsed.title)
+    default_subject = (
+        f"feat(compliance): implement {clean_title}"
+        if clean_title
+        else "feat(compliance): apply regulatory compliance update"
+    )
+    names = ", ".join(
+        dict.fromkeys(
+            _single_line(m.bank_policy_ref)
+            for m in mappings[:2]
+            if m.bank_policy_ref.strip()
         )
-        raw_subject = (
-            f"feat(compliance): update {names} for {circular_id}"
-            if names
-            else f"feat(compliance): implement {parsed.title or circular_id}"
-        )
-    else:
-        raw_subject = f"feat(compliance): implement {parsed.title or circular_id}"
-
+    )
+    raw_subject = f"feat(compliance): update {names}" if names else default_subject
     subject = (
         normalize_conventional_subject(raw_subject)
-        or normalize_conventional_subject(
-            f"feat(compliance): implement circular {circular_id}"
-        )
+        or normalize_conventional_subject(default_subject)
         or "feat(compliance): apply regulatory compliance update"
     )
 
-    body_parts: list[str] = []
-    overview = parsed.summary.strip() or parsed.title.strip()
-    if overview:
-        body_parts.append(overview)
-
+    bullets: list[str] = []
     if mappings:
-        bullets = [
-            f"- {m.bank_policy_ref} (Clause {m.clause_id}): "
-            f"{m.current_rule_summary} -> {m.required_change}"
-            for m in mappings[:8]
-        ]
-        body_parts.append("\n".join(bullets))
+        for m in mappings[:8]:
+            if m.parameter_proposal is not None:
+                p = m.parameter_proposal
+                location, current_val, proposed_val = format_parameter_values(p)
+                bullets.append(
+                    f"- Update `{p.parameter_key}` in `{location}` from "
+                    f"`{current_val}` to `{proposed_val}` "
+                    f"(Clause {m.clause_id})."
+                )
+            else:
+                bullets.append(
+                    f"- Update {_single_line(m.bank_policy_ref)} "
+                    f"({_single_line(m.current_rule_summary)} -> "
+                    f"{_single_line(m.required_change)}) "
+                    f"for Clause {m.clause_id}."
+                )
+    else:
+        overview = _single_line(parsed.summary) or clean_title
+        if overview:
+            bullets.append(f"- {overview}")
 
-    meta_lines = [
-        line
-        for line in (
-            _format_files_line(verification.changed_files),
-            f"Circular: {circular_id}",
-        )
-        if line
-    ]
-    body_parts.append("\n".join(meta_lines))
-    return CommitMessage(subject=subject, body="\n\n".join(body_parts))
+    files_bullet = _format_files_bullet(verification.changed_files)
+    if files_bullet:
+        bullets.append(files_bullet)
+
+    return CommitMessage(subject=subject, body="\n".join(bullets))
 
 
 def build_feedback_fallback_commit_message(
@@ -232,18 +241,15 @@ def build_feedback_fallback_commit_message(
         )
         or "fix(compliance): address pull request review feedback"
     )
-    feedback_summary = " ".join(payload.feedback.split())
+    feedback_summary = _single_line(payload.feedback)
     if len(feedback_summary) > 400:
         feedback_summary = _truncate_at_word_boundary(feedback_summary, 400)
 
-    body_lines = [
-        f"Address review feedback on PR #{payload.pr_number}: {feedback_summary}"
-    ]
-    files_line = _format_files_line(verification.changed_files)
-    if files_line:
-        body_lines.append(files_line)
-    body_lines.append(f"Circular: {payload.circular_id}")
-    return CommitMessage(subject=subject, body="\n\n".join(body_lines))
+    bullets = [f"- Address PR #{payload.pr_number} review feedback: {feedback_summary}"]
+    files_bullet = _format_files_bullet(verification.changed_files)
+    if files_bullet:
+        bullets.append(files_bullet)
+    return CommitMessage(subject=subject, body="\n".join(bullets))
 
 
 def _merge_agent_and_fallback(
@@ -260,7 +266,6 @@ def resolve_compliance_commit_message(
     messages: dict[str, CommitMessage],
     repo_full_name: str,
     allow_default: bool,
-    circular_id: str,
     parsed: ParsedCircular,
     verification: VerificationResult,
     spec: ImplementationSpec | None = None,
@@ -270,7 +275,6 @@ def resolve_compliance_commit_message(
         messages, repo_full_name, allow_default=allow_default
     )
     fallback = build_compliance_fallback_commit_message(
-        circular_id=circular_id,
         parsed=parsed,
         verification=verification,
         spec=spec,
