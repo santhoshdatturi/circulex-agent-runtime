@@ -467,7 +467,7 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
                 required_change="Log board acknowledgement.",
             ),
         ],
-        impact_analysis="Requires Maker-Checker DB threshold update only.",
+        impact_analysis="Requires DB threshold update only.",
     )
 
     backend = MagicMock()
@@ -503,7 +503,7 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
         (settings.reports_dir / "compliance_report.json").read_text("utf-8")
     )
     assert len(report.parameter_proposals) == 1
-    assert report.change_scope == "maker_checker_db"
+    assert report.change_scope == "db_only"
     assert report.parameter_proposals[0]["parameter_key"] == "UPI_NEW_PAYEE_CAP_INR"
     assert report.parameter_proposals[0]["proposed_value"] == "25000"
     assert report.obligation_mappings[1]["parameter_proposal"] is None

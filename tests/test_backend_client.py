@@ -85,7 +85,7 @@ async def test_backend_client_fetches_mcp_servers_without_v1_suffix() -> None:
                     },
                     {
                         "id": "srv-2",
-                        "name": "maker-checker",
+                        "name": "db-parameters",
                         "url": "https://mcp.bank.test/mc",
                         "transport": "streamable_http",
                         "headers": {"X-Api-Key": "mc-key"},
@@ -107,7 +107,7 @@ async def test_backend_client_fetches_mcp_servers_without_v1_suffix() -> None:
     assert requested_urls == [
         "https://api.circulex.test/v1/internal/sandboxes/circ-123/mcp-servers"
     ]
-    assert [s.name for s in servers] == ["core-banking", "maker-checker"]
+    assert [s.name for s in servers] == ["core-banking", "db-parameters"]
     assert servers[0].headers == {"Authorization": "Bearer bank-secret"}
 
 

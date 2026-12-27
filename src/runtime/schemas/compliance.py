@@ -90,7 +90,7 @@ class ParsedCircular(BaseModel):
 
 class ParameterProposal(BaseModel):
     """
-    Optional structured Bank MCP / Maker-Checker parameter delta extracted
+    Optional structured Bank MCP / DB parameter delta extracted
     from regulatory obligations (without guessing repository or code scope).
     """
 

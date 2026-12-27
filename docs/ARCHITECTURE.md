@@ -152,7 +152,7 @@ Temporal Activity (polled on queue: sandbox-{circular_id})
   │
   ├── (A2A) ──► [Policy & Obligation Mapper Agent]
   │               └── (MCP Client) ──► [Bank Remote MCP Server]
-  │                     Reads existing bank parameters, rules, & maker-checker inputs
+  │                     Reads existing bank parameters, rules, & DB parameter inputs
   │                     Produces structured Implementation Spec (JSON / Markdown)
   │
   ├── (Subprocess wrapped in strands-agents/box)
@@ -167,7 +167,7 @@ Temporal Activity (polled on queue: sandbox-{circular_id})
 ### Key Design Principles
 - **A2A vs. MCP:**
   - **A2A** handles **agent-to-agent** delegation and artifact exchange (`Supervisor` ↔ `Circular Interpreter` ↔ `Policy Mapper`).
-  - **MCP** handles **agent-to-system** data access (reading bank parameters, policies, and maker-checker analyst inputs).
+  - **MCP** handles **agent-to-system** data access (reading bank parameters, policies, and DB parameter inputs).
 - **Deterministic Verification:** Never rely on the LLM/coding agent to self-report test results or format the final PR. Deterministic Python code re-runs the test/backtest suite, captures metrics, uploads artifacts to S3, pushes commits, and creates the PR with full compliance evidence.
 - **Strict Backend Boundary (Token & MCP Config Calls Only):** `circulex-agent-runtime` communicates workflow results and opened PR metadata (`PullRequestResult`) back through Temporal activity outputs/heartbeats and bank-facing S3 compliance reports (`reports/{team_id}/{circular_id}/...`). Its **only** direct HTTP calls to `circulex-backend` (authenticated with `SANDBOX_API_JWT`) are:
   - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/github-token` — fetches on-demand, 1-hour, repository-scoped GitHub App installation tokens.

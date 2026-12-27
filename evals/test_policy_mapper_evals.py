@@ -100,7 +100,7 @@ async def test_policy_mapper_agent_evals() -> None:
             ],
         ),
         _load_mapper_case(
-            "maker_checker_only",
+            "db_only",
             title="SEBI Custodial Margin Shortfall Intimation SLA Revision",
             regulator="SEBI",
             summary="Reduces margin shortfall alert SLA from 15 minutes to 10 minutes.",

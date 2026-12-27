@@ -65,7 +65,7 @@ def _load_standard_case(folder: str) -> Case[Any, Any]:
 async def test_interpreter_agent_evals() -> None:
     cases = [
         _load_standard_case("rbi_ctr_kyc"),
-        _load_standard_case("maker_checker_only"),
+        _load_standard_case("db_only"),
         _build_large_chunked_case(),
     ]
     agent = CircularInterpreterAgent()

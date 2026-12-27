@@ -318,11 +318,11 @@ def _resolve_report_change_scope(
     *,
     has_code_changes: bool,
     has_parameter_proposals: bool,
-) -> Literal["maker_checker_db", "code_and_db", "code_only"]:
+) -> Literal["db_only", "code_and_db", "code_only"]:
     if has_code_changes and has_parameter_proposals:
         return "code_and_db"
     if has_parameter_proposals:
-        return "maker_checker_db"
+        return "db_only"
     return "code_only"
 
 

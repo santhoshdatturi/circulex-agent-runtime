@@ -300,7 +300,7 @@ async def test_mcp_replay_server_and_eval_runner_persist_report(
             "ledger-api": {"config_keys": ["MARGIN_ALERT_SLA_MINUTES"]}
         },
         "control_gaps": [],
-        "maker_checker_params": {"proposed_sla_minutes": 10},
+        "db_params": {"proposed_sla_minutes": 10},
     }
     call_log: list[dict[str, Any]] = []
     async with replay_mcp_server(snapshot, call_log=call_log) as server:

@@ -33,7 +33,7 @@
       "summary": "Margin intimation SLA is 15 minutes; revised circular requires 10 minutes."
     }
   ],
-  "maker_checker_params": {
+  "db_params": {
     "proposed_sla_minutes": 10
   }
 }

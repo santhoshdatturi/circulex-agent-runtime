@@ -147,8 +147,8 @@ async def _local_mcp_server() -> AsyncGenerator[SandboxMcpServer]:
         )
 
     @mcp.tool()
-    def get_maker_checker_params() -> str:
-        """Return compliance analyst maker-checker parameters."""
+    def get_db_params() -> str:
+        """Return compliance DB parameters."""
         return json.dumps(
             {"effective_immediately": True, "currency": "INR", "new_limit": 50_000}
         )
@@ -894,7 +894,7 @@ def main() -> None:
     parser.add_argument(
         "--no-repos",
         action="store_true",
-        help="Run without target repositories (useful for testing DB/Maker-Checker-only parameter proposals).",
+        help="Run without target repositories (useful for testing DB-only parameter proposals).",
     )
     parser.add_argument(
         "--coding-mode",

@@ -100,7 +100,7 @@
       "summary": "High-risk periodic refresh cycle set to 24 months; revised circular requires 12 months."
     }
   ],
-  "maker_checker_params": {
+  "db_params": {
     "effective_date": "2026-10-01",
     "currency": "INR",
     "reporting_channel": "FIU-IND"

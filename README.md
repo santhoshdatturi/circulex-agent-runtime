@@ -6,7 +6,7 @@ For architecture details, sandbox environment contracts, and Temporal worker spe
 
 ## Responsibilities
 
-- **Regulatory Analysis (A2A + MCP):** Coordinates specialized Python agents over A2A and reads bank parameters / maker-checker inputs from remote MCP servers.
+- **Regulatory Analysis (MCP):** Reads bank / DB parameter inputs from remote MCP servers.
 - **Sandboxed Code Execution:** Runs coding-agent edits and repo checks inside `strands-agents/box`.
 - **Verification & PRs:** Executes repo test suites and backtests, uploads validation reports to S3, pushes feature branches, and creates/updates GitHub PRs.
 

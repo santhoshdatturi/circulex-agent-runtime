@@ -43,8 +43,8 @@ def build_snapshot_mcp_server(
         snapshot.get("service_schemas", {})
     )
     control_gaps: list[dict[str, Any]] = list(snapshot.get("control_gaps", []))
-    maker_checker_params: dict[str, Any] = dict(
-        snapshot.get("maker_checker_params", {})
+    db_params: dict[str, Any] = dict(
+        snapshot.get("db_params") or snapshot.get("maker_checker_params") or {}
     )
 
     def _record(tool_name: str, **kwargs: Any) -> None:
@@ -116,10 +116,10 @@ def build_snapshot_mcp_server(
             g for g in control_gaps if str(g.get("regulator", "")).upper() == target
         ]
 
-    @mcp.tool(description="Return compliance analyst maker-checker parameters.")
-    def get_maker_checker_params() -> str:
-        _record("get_maker_checker_params")
-        return json.dumps(maker_checker_params, indent=2)
+    @mcp.tool(description="Return compliance DB parameters.")
+    def get_db_params() -> str:
+        _record("get_db_params")
+        return json.dumps(db_params, indent=2)
 
     return mcp
 

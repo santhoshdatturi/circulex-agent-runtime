@@ -70,7 +70,7 @@ class BankComplianceReport(BaseModel):
 
     circular_id: str
     team_id: str
-    change_scope: Literal["maker_checker_db", "code_and_db", "code_only"] = "code_only"
+    change_scope: Literal["db_only", "code_and_db", "code_only"] = "code_only"
     summary: str
     clause_references: list[str] = Field(default_factory=list)
     obligation_mappings: list[dict[str, Any]] = Field(default_factory=list)

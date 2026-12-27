@@ -198,7 +198,7 @@ If the worker or EC2 crashes mid-activity and Temporal retries `run_compliance_p
   Authorization: Bearer {SANDBOX_API_JWT}
   ```
 - `circulex-backend` returns all `is_active=True` `McpServer` records for the circular's `team_id` with decrypted outbound HTTP `headers` (`Bearer`, `API Key`, or `OAuth2` token).
-- `mcp_client.py` connects to **all** returned servers concurrently via `streamable_http` and namespaces tools as `{server_name}__{tool_name}` so `PolicyMapper` can query multiple bank systems (e.g., core banking parameters + maker-checker inputs) without name collisions.
+- `mcp_client.py` connects to **all** returned servers concurrently via `streamable_http` and namespaces tools as `{server_name}__{tool_name}` so `PolicyMapper` can query multiple bank systems (e.g., core banking parameters + DB parameter inputs) without name collisions.
 - Credentials remain strictly in memory in the outer runtime and are never written to disk or passed into `box`.
 
 ### 6.2 Git & GitHub Operations (`infra/git_ops.py`, `infra/github_pr.py`)
