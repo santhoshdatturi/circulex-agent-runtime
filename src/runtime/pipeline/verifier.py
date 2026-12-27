@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import logging
 import os
 import time
@@ -143,14 +142,6 @@ async def verify_repository(
 
     changed = await git_ops.changed_files(repo_dir)
     diff_stat = await git_ops.diff_stat(repo_dir)
-    diff_patch = ""
-    diff_patch_fn = getattr(git_ops, "diff_patch", None)
-    if changed and callable(diff_patch_fn):
-        maybe_patch = diff_patch_fn(repo_dir)
-        if inspect.isawaitable(maybe_patch):
-            resolved_patch = await maybe_patch
-            if isinstance(resolved_patch, str):
-                diff_patch = resolved_patch
 
     if not results:
         return VerificationResult(
@@ -161,7 +152,6 @@ async def verify_repository(
             checks=[],
             changed_files=changed,
             diff_stat=diff_stat,
-            diff_patch=diff_patch,
         )
 
     passed = all(r.passed for r in results)
@@ -172,5 +162,4 @@ async def verify_repository(
         checks=results,
         changed_files=changed,
         diff_stat=diff_stat,
-        diff_patch=diff_patch,
     )

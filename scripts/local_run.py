@@ -745,8 +745,8 @@ async def _run_local(
             return (
                 "[LOCAL REPORT] "
                 f"scope={report.change_scope} "
-                f"proposals={len(report.parameter_proposals)} "
-                f"verifications={len(report.verification_results)}"
+                f"mappings={len(report.obligation_mappings)} "
+                f"proposals={len(report.parameter_proposals)}"
             )
 
         summary_line = await asyncio.to_thread(_summarize)

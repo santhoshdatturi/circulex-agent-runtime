@@ -234,8 +234,8 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     report = BankComplianceReport.model_validate_json(
         (settings.reports_dir / "compliance_report.json").read_text("utf-8")
     )
-    assert report.obligation_mappings[0]["current_rule_summary"] == "100k"
-    assert report.obligation_mappings[0]["required_change"] == "50k"
+    assert report.obligation_mappings[0].current_rule_summary == "100k"
+    assert report.obligation_mappings[0].required_change == "50k"
     assert not hasattr(report, "parameter_changes")
 
 
@@ -505,9 +505,9 @@ async def test_compliance_pipeline_uploads_report_when_only_parameter_proposals_
     )
     assert len(report.parameter_proposals) == 1
     assert report.change_scope == "db_only"
-    assert report.parameter_proposals[0]["parameter_key"] == "UPI_NEW_PAYEE_CAP_INR"
-    assert report.parameter_proposals[0]["proposed_value"] == "25000"
-    assert report.obligation_mappings[1]["parameter_proposal"] is None
+    assert report.parameter_proposals[0].parameter_key == "UPI_NEW_PAYEE_CAP_INR"
+    assert report.parameter_proposals[0].proposed_value == "25000"
+    assert report.obligation_mappings[1].parameter_proposal is None
 
 
 def test_branch_name_deduplicates_reference_and_fallback_pr_body_handles_empty_title() -> None:

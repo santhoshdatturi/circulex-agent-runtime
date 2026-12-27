@@ -44,7 +44,11 @@ from runtime.pipeline.toolchain import prepare_repo_toolchain
 from runtime.pipeline.verifier import format_verification_failures, verify_repository
 from runtime.prompts.formatting import format_deterministic_checks_markdown
 from runtime.schemas.compliance import ImplementationSpec, ParsedCircular
-from runtime.schemas.reports import BankComplianceReport, VerificationResult
+from runtime.schemas.reports import (
+    BankComplianceReport,
+    ReportParameterProposal,
+    VerificationResult,
+)
 from runtime.schemas.temporal import (
     PullRequestResult,
     RunCompliancePipelineInput,
@@ -369,32 +373,13 @@ async def _open_pull_requests(
 
 def _build_report_parameter_proposals(
     spec: ImplementationSpec,
-) -> list[dict[str, object]]:
-    proposals: list[dict[str, object]] = []
-    for idx, mapping in enumerate(spec.mappings, start=1):
-        prop = mapping.parameter_proposal
-        if prop is None:
-            continue
-        proposal_id = (
-            prop.proposal_id.strip()
-            or f"prop-{idx}-{prop.policy_id}-{prop.parameter_key}"
-        )
-        proposals.append(
-            {
-                "proposal_id": proposal_id,
-                "clause_id": mapping.clause_id,
-                "bank_policy_ref": mapping.bank_policy_ref,
-                "mcp_source": mapping.mcp_source,
-                "policy_id": prop.policy_id,
-                "service_or_table": prop.service_or_table,
-                "parameter_key": prop.parameter_key,
-                "current_value": prop.current_value,
-                "proposed_value": prop.proposed_value,
-                "unit": prop.unit,
-                "rationale": prop.rationale,
-            }
-        )
-    return proposals
+) -> list[ReportParameterProposal]:
+    return [
+        proposal
+        for idx, mapping in enumerate(spec.mappings, start=1)
+        if (proposal := ReportParameterProposal.from_mapping(mapping, index=idx))
+        is not None
+    ]
 
 
 def _resolve_report_change_scope(
@@ -415,35 +400,20 @@ async def _write_and_upload_report(
     team_id: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
-    verifications: list[VerificationResult],
+    has_code_changes: bool,
 ) -> None:
     proposals = _build_report_parameter_proposals(spec)
     report = BankComplianceReport(
         circular_id=circular_id,
         team_id=team_id,
         change_scope=_resolve_report_change_scope(
-            has_code_changes=any(v.changed_files for v in verifications),
+            has_code_changes=has_code_changes,
             has_parameter_proposals=bool(proposals),
         ),
         summary=parsed.summary,
         clause_references=[c.clause_id for c in parsed.clauses],
-        obligation_mappings=[
-            {
-                "clause_id": m.clause_id,
-                "bank_policy_ref": m.bank_policy_ref,
-                "mcp_source": m.mcp_source,
-                "current_rule_summary": m.current_rule_summary,
-                "required_change": m.required_change,
-                "parameter_proposal": (
-                    m.parameter_proposal.model_dump()
-                    if m.parameter_proposal is not None
-                    else None
-                ),
-            }
-            for m in spec.mappings
-        ],
+        obligation_mappings=list(spec.mappings),
         parameter_proposals=proposals,
-        verification_results=verifications,
         impact_analysis=spec.impact_analysis,
     )
     report_path = settings.reports_dir / "compliance_report.json"
@@ -583,7 +553,6 @@ async def run_compliance_pipeline_impl(
                 non_retryable=True,
             )
 
-        modified_verifications = [ver for _, _, ver in modified_repos]
         pr_results: list[PullRequestResult] = []
         if modified_repos:
             set_stage(tracker, "pushing_and_opening_prs")
@@ -609,6 +578,6 @@ async def run_compliance_pipeline_impl(
                 team_id=_extract_team_id(payload.s3_object_key),
                 parsed=parsed,
                 spec=spec,
-                verifications=modified_verifications,
+                has_code_changes=bool(modified_repos),
             )
         return pr_results

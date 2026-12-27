@@ -210,7 +210,7 @@ async def test_verify_repository_skips_cleanly_when_no_scripts_exist(
     assert ver.checks == []
     assert ver.skipped_reason is not None
     assert ver.changed_files == ["index.js"]
-    assert "MAX_DAYS = 90" in ver.diff_patch
+    assert not hasattr(ver, "diff_patch")
 
 
 async def test_verify_repository_runs_commands_deterministically(

@@ -248,10 +248,11 @@ async def test_coding_runner_e2e_evals(
             git_ops=git_ops,
             commands=detected,
         )
+        diff_patch = await git_ops.diff_patch(repo_dir)
         porcelain = await run_git(["status", "--porcelain"], cwd=repo_dir)
         return {
             "coding_passed": coding_res.passed,
-            "verifications": [ver.model_dump()],
+            "verifications": [{**ver.model_dump(), "diff_patch": diff_patch}],
             "git_status_porcelain": porcelain,
         }
 
