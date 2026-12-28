@@ -10,13 +10,11 @@ For the detailed internal runtime design (EC2 host directory layout, `src/runtim
 
 Because **Temporal** already handles durable execution, retries, and state persistence across long-running regulatory tasks and PR review cycles, `circulex-agent-runtime` should use a **lightweight, code-first Python agent SDK** rather than a competing workflow/state-machine framework (such as LangGraph or CrewAI).
 
-### Primary Recommendation: `strands-agents`
-- **Ecosystem alignment:** Built alongside `strands-agents/box`, providing a cohesive stack for OS-level sandboxing, policy enforcement, and credential injection.
-- **Native protocol support:** Built-in **MCP client**, **A2A (`strands.multiagent.a2a`)**, and multi-agent **Supervisor ("Agents as Tools" / Swarm)** patterns.
-- **Model-agnostic:** Supports Bedrock, Anthropic, OpenAI, Gemini, and other providers.
-
-### Alternative: `pydantic-ai`
-- Strong choice if you prioritize strict Pydantic structured outputs for regulatory clause extraction, obligation mapping, and `ty`-friendly static typing, with native MCP and A2A (`fasta2a`) support.
+### Primary Framework: `strands-agents`
+- **Ecosystem alignment:** Built alongside `strands-agents/box`, providing a cohesive stack for OS-level sandboxing, policy enforcement, and credential isolation.
+- **Native MCP & telemetry support:** Built-in **MCP client** (`streamable_http`) and `EventLoopMetrics` token tracking (`UsageTracker`).
+- **Deterministic production orchestration:** In production, `compliance_pipeline.py` and `feedback_pipeline.py` orchestrate agents deterministically with disk checkpoints, while `SupervisorAgent` (`src/runtime/agents/supervisor.py`) uses Strands `@tool` ("Agents as Tools") for offline evaluation comparisons.
+- **Model-agnostic:** `model_factory.py` supports OpenAI-compatible gateways (such as NVIDIA NIM) and Google Gemini (`GeminiModel`).
 
 ---
 
@@ -76,7 +74,7 @@ When a circular is created, `circulex-backend`'s Temporal control-plane activity
 | `MODEL_EXTRACTION` | Deterministic model ID for `extraction` tier |
 | `MODEL_CODING` | Deterministic model ID for `coding` tier |
 
-> **What is NOT in `sandbox.env`:** `AI_GATEWAY_API_KEY` (fetched at runtime from AWS SSM `/circulex/sandbox/ai-gateway-api-key` via `CirculexSandboxRole`, or read from env in local dev), `TEMPORAL_API_KEY`, and bank MCP server credentials are not written to `sandbox.env`. Never bake secrets into the AMI or prompt text.
+> **Security note on secrets:** Bank MCP credentials and GitHub installation tokens are never written to `sandbox.env` and are fetched on demand from `circulex-backend` using `SANDBOX_API_JWT`. In local dev, `AI_GATEWAY_API_KEY` and optional `TEMPORAL_API_KEY`/`TEMPORAL_TLS_ENABLED` are read from `.env` or environment; in production EC2 environments, secret injection should avoid `UserData` and pull secrets from AWS Secrets Manager via `CirculexSandboxRole`.
 
 ### 2.4 AWS IAM Permissions & Network Boundaries
 
@@ -106,6 +104,9 @@ When a circular is created, `circulex-backend`'s Temporal control-plane activity
          circular_id: str
          s3_object_key: str
          repositories: list[TargetRepositorySpec]
+         circular_title: str = ""
+         regulator: str | None = None
+         reference_number: str | None = None
      ```
    - **Output (`list[PullRequestResult]`):**
      ```python
@@ -129,6 +130,7 @@ When a circular is created, `circulex-backend`'s Temporal control-plane activity
          repository_full_name: str
          pr_number: int
          feedback: str
+         branch_name: str = ""
      ```
 
 > **Heartbeats & Stop/Resume Caveats:**
@@ -140,54 +142,55 @@ When a circular is created, `circulex-backend`'s Temporal control-plane activity
 
 ## 3. How Components Interact Inside the EC2 Sandbox
 
-Temporal coordinates **coarse-grained durable stages** (`run_compliance_pipeline`, `apply_pr_feedback`) by dispatching activities to the per-task queue `sandbox-{circular_id}`. Inside each activity, the runtime orchestrates specialized agents and deterministic verification:
+Temporal coordinates coarse-grained durable activities (`run_compliance_pipeline`, `apply_pr_feedback`) on the per-circular task queue `sandbox-{circular_id}`. Inside each activity, the runtime executes a deterministic Python pipeline with atomic disk checkpoints, Strands-based extraction/mapping agents, sandboxed Goose coding and verification runners, and deterministic repository checks:
 
 ```text
 Temporal Activity (polled on queue: sandbox-{circular_id})
   │
   ▼
-[Supervisor Agent (Python)]
-  ├── (A2A) ──► [Circular Interpreter Agent]
-  │               └── Parses regulatory circular (PDF/text) into structured clauses
+[Deterministic Pipeline (`compliance_pipeline.py` / `feedback_pipeline.py`)]
+  ├── (1) S3 Download + Document Loader (`pymupdf4llm` / `python-docx`)
+  │         └──► [CircularInterpreterAgent] -> checkpoint `01_parsed_circular.json`
   │
-  ├── (A2A) ──► [Policy & Obligation Mapper Agent]
-  │               └── (MCP Client) ──► [Bank Remote MCP Server]
-  │                     Reads existing bank parameters, rules, & DB parameter inputs
-  │                     Produces structured Implementation Spec (JSON / Markdown)
+  ├── (2) (MCP Streamable HTTP) ──► [Bank Remote MCP Servers]
+  │         └──► [PolicyMapperAgent] -> checkpoint `02_implementation_spec.json`
+  │                                     (ObligationMappings + ParameterProposals)
   │
-  ├── (Subprocess wrapped in strands-agents/box)
-  │     └──► [Goose / Kilo Coding Agent]
-  │             Edits cloned bank repo, writes tests, runs local checks
+  ├── (3) GitOpsClient + Toolchain Prep (`mise`, `uv`, `pnpm`, `go`, `mvnw`/`gradlew`)
+  │         └── Clones target repos to `/opt/circulex/workspace/<repo>`
   │
-  └── (Deterministic Python Post-Step)
-        └── Re-runs tests & historical backtests, uploads reports to S3,
-            pushes feature branch via git, and opens/updates the GitHub PR
+  ├── (4) Verification Loop (up to `MAX_CODING_ATTEMPTS = 3`):
+  │     ├── [CodingRunner] (`strands-agents/box` Read-Write `profile.toml` + Goose)
+  │     ├── [Deterministic Verifier] (`verify_repository` runs detected repo checks)
+  │     └── [VerificationRunner] (`strands-agents/box` Read-Only `verifier_profile.toml` + Goose)
+  │           └── Audits diffs against spec & writes fail-closed `.circulex/verification_verdict.json`,
+  │               `.circulex/prs/<repo>/PR.md`, and `.circulex/commit_messages.json`
+  │
+  └── (5) Outer Runtime Delivery & Telemetry:
+        └── Pushes branches, opens/updates GitHub PRs, uploads `compliance_report.json` to S3,
+            and flushes idempotent token metrics to `POST /v1/internal/sandboxes/{id}/usage`
 ```
 
 ### Key Design Principles
-- **A2A vs. MCP:**
-  - **A2A** handles **agent-to-agent** delegation and artifact exchange (`Supervisor` ↔ `Circular Interpreter` ↔ `Policy Mapper`).
-  - **MCP** handles **agent-to-system** data access (reading bank parameters, policies, and DB parameter inputs).
-- **Deterministic Verification:** Never rely on the LLM/coding agent to self-report test results or format the final PR. Deterministic Python code re-runs the test/backtest suite, captures metrics, uploads artifacts to S3, pushes commits, and creates the PR with full compliance evidence.
-- **Strict Backend Boundary (Token & MCP Config Calls Only):** `circulex-agent-runtime` communicates workflow results and opened PR metadata (`PullRequestResult`) back through Temporal activity outputs/heartbeats and bank-facing S3 compliance reports (`reports/{team_id}/{circular_id}/...`). Its **only** direct HTTP calls to `circulex-backend` (authenticated with `SANDBOX_API_JWT`) are:
+- **Deterministic Outer Control Flow:** Outer Python pipeline code controls document loading, checkpointing, toolchain prep, test execution, Git/PR operations, and S3 uploads—ensuring reproducible execution and clean Temporal retry resumption.
+- **Dual-Goose Read-Write / Read-Only Separation:** `CodingRunner` edits target repositories inside a Read-Write `box` profile (`policies/profile.toml`), while `VerificationRunner` audits the resulting `git diff` and check outputs inside a separate Read-Only repository `box` profile (`policies/verifier_profile.toml`) that can write only under `/opt/circulex/workspace/.circulex/`.
+- **Strict Backend Boundary (Tokens, MCP Config & Usage Telemetry):** `circulex-agent-runtime` returns opened PR metadata (`PullRequestResult`) via Temporal and uploads `BankComplianceReport` JSON to S3 (`reports/{team_id}/{circular_id}/compliance_report.json`). Its only direct HTTP calls to `circulex-backend` (authenticated with `SANDBOX_API_JWT`) are:
   - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/github-token` — fetches on-demand, 1-hour, repository-scoped GitHub App installation tokens.
   - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/mcp-servers` — fetches active team MCP server endpoints and resolved outbound auth headers for the outer runtime's MCP client.
+  - `POST {BACKEND_API_URL}/v1/internal/sandboxes/{circular_id}/usage` — flushes idempotent LLM token usage events (`UsageTracker`).
 
 ---
 
-## 4. Connecting Python Agents to Goose / Kilo
+## 4. Connecting Python Agents to Goose
 
-### Option A: Headless Subprocess Wrapped in `strands-agents/box` (Recommended)
-1. The outer runtime writes a global implementation spec (`/opt/circulex/workspace/.circulex/task.md`) containing regulatory clause references, obligation mappings, target files across all cloned repositories, and required check commands.
-2. `CodingRunner` invokes Goose headlessly inside `strands-agents/box` rooted at the global workspace (`/opt/circulex/workspace`) so Goose can inspect cross-repo relationships and edit across repositories:
+### Active Implementation: Headless Subprocess Wrapped in `strands-agents/box`
+1. **Coding Step (`CodingRunner`):** The outer runtime renders `/opt/circulex/workspace/.circulex/task.md` containing regulatory clauses, obligation mappings, detected check commands, and any prior attempt failures, then invokes Goose headlessly inside Read-Write `strands-agents/box`:
    ```bash
    box run --no-banner /opt/circulex/circulex-agent-runtime/policies/profile.toml -- \
-     run --no-session --with-builtin developer -i .circulex/task.md
+     run --name <session_name> --with-builtin developer -i .circulex/task.md
    ```
-3. `box` constrains Goose to `/opt/circulex/workspace/**`, blocks unauthorized network egress (GitHub, S3, AWS IMDS), and forwards only AI Gateway credentials (`OPENAI_HOST`, `OPENAI_BASE_PATH`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GOOSE_MODEL`) while outer `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` variables are stripped.
-
-### Option B: A2A / ACP Wrapper Around Goose / Kilo
-Wrap the `box run ... goose run` execution in a thin Python A2A server (`CodingAgent`) so the Supervisor interacts with Goose/Kilo over the same A2A task/artifact protocol as the non-coding agents—useful if streaming progress updates or multi-turn PR review refinement is needed.
+2. **Audit & PR Authoring Step (`VerificationRunner`):** After deterministic checks pass (`verify_repository`), the outer runtime renders `.circulex/verify_task.md` and invokes a second Goose pass inside Read-Only `strands-agents/box` (`policies/verifier_profile.toml`) to verify spec alignment, detect test tampering, and produce `.circulex/verification_verdict.json`, `.circulex/prs/<repo>/PR.md`, and `.circulex/commit_messages.json`.
+3. `BoxGooseRunner` constrains Goose to `/opt/circulex/workspace/**`, blocks unauthorized network egress (GitHub, S3, AWS IMDS, localhost), and forwards only AI Gateway credentials while stripping `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*`.
 
 ---
 
@@ -198,11 +201,11 @@ To keep infrastructure provisioning cleanly separated from agent execution, `str
 | Layer / Artifact | Lives in `circulex-backend` | Lives in `circulex-agent-runtime` |
 | :--- | :--- | :--- |
 | **OS Binary Installation** | **Yes** — `infra/packer/sandbox.pkr.hcl` installs the `box` binary (alongside `uv`, `git`, `goose`, `mise`) into the Golden AMI. | **No** |
-| **EC2 Bootstrap & `systemd`** | **Yes** — `app/infrastructure/providers/ec2.py` writes `/opt/circulex/sandbox.env` (`CIRCULAR_ID`, `CIRCULAR_S3_KEY`, `BACKEND_API_URL`, `SANDBOX_API_JWT`, `TEMPORAL_*`) and registers `circulex-agent-runtime.service` so the runtime starts on boot and stop/start resume. | **No** |
+| **EC2 Bootstrap & `systemd`** | **Yes** — `app/infrastructure/providers/ec2.py` writes `/opt/circulex/sandbox.env` and registers `circulex-agent-runtime.service` so the runtime starts on boot and stop/start resume. | **No** |
 | **EC2 Lifecycle (`run`/`stop`/`start`/`terminate`)** | **Yes** — Temporal Control-Plane Worker (`app/workflows/`) manages the EC2 instance lifecycle. | **No** |
-| **Dogwood Policies (`.cedar`)** | **No** | **Yes** — Defines default-deny filesystem, process, and network rules (`policies/dogwood.cedar`) so Goose/Kilo has **zero** GitHub/S3/SSM access and can only edit `/opt/circulex/workspace/**`. |
-| **`box` Credential Isolation** | **No** (Backend mints 1-hr repo-scoped GitHub tokens & decrypts MCP headers on demand; EC2 IAM Role only reads `circulars/*`, writes `reports/*`, and reads SSM `/circulex/sandbox/*`). | **Yes** — `CodingRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` before invoking `box`, passing only AI Gateway env vars to Goose while keeping GitHub/MCP/S3 credentials strictly in the outer Python runtime. |
-| **Invoking `box run ...`** | **No** | **Yes** — `CodingRunner` invokes `box run --no-banner .../policies/profile.toml -- run ...` against the global `/opt/circulex/workspace`. |
+| **Dogwood Policies (`.cedar`)** | **No** | **Yes** — Defines Read-Write coding (`policies/profile.toml` + `policies/dogwood.cedar`) and Read-Only verification (`policies/verifier_profile.toml` + `policies/verifier_dogwood.cedar`) policies so Goose has zero GitHub/S3/SSM access. |
+| **`box` Credential Isolation** | **No** (Backend mints 1-hr repo-scoped GitHub tokens & decrypts MCP headers on demand; EC2 IAM Role only reads `circulars/*`, writes `reports/*`, and reads SSM `/circulex/sandbox/*`). | **Yes** — `BoxGooseRunner` strips `AWS_*`, `GITHUB_*`, `SANDBOX_API_JWT`, and `TEMPORAL_*` before invoking `box`, passing only AI Gateway env vars to Goose while keeping GitHub/MCP/S3 credentials strictly in the outer Python runtime. |
+| **Invoking `box run ...`** | **No** | **Yes** — `CodingRunner` and `VerificationRunner` invoke `box run --no-banner ...` against `/opt/circulex/workspace`. |
 
 ---
 
@@ -233,9 +236,9 @@ To prevent the AI coding agent from pushing unverified code or leaking credentia
      }
      ```
 3. **Clone & Branch (Outer Runtime):**
-   - Clones each `full_name` into `/opt/circulex/workspace/<repo>` using the short-lived `x-access-token:<ghs_...>` URL (without persisting the token in `.git/config` or remote URLs) and checks out `circulex/{circular_id}`.
-4. **Sandboxed Coding (`goose` inside `strands-agents/box`):**
-   - `goose` runs inside `box` at `/opt/circulex/workspace` with **zero GitHub/S3/SSM credentials** and **no outbound GitHub/AWS network access**, reading `/opt/circulex/workspace/.circulex/task.md` and editing files across the cloned repositories.
-5. **Verify, Push, Open PR & Return Results (Outer Runtime):**
-   - Outer Python runtime runs deterministic tests/backtests per repository, uploads bank-facing compliance reports to `s3://{AWS_S3_BUCKET_NAME}/reports/{team_id}/{circular_id}/...`, fetches a fresh token if needed, pushes commits and opens PRs **only** for repositories with actual changes, and returns `list[PullRequestResult]` (`repository_id`, `branch_name`, `pr_number`, `pr_url`) from `run_compliance_pipeline`.
-   - `circulex-backend`'s control-plane activity `record_circular_pull_requests` persists those PR details into `circular_repositories` so incoming GitHub PR review/merge webhooks route back to the Temporal workflow.
+   - Clones each `full_name` into `/opt/circulex/workspace/<repo>` using the short-lived `x-access-token:<ghs_...>` URL via ephemeral `http.extraheader` (without persisting the token in `.git/config` or remote URLs) and checks out `circulex/{slug}-{short_id}` (built by `build_circular_branch_name`).
+4. **Sandboxed Coding & Read-Only Verification (`goose` inside `strands-agents/box`):**
+   - `CodingRunner` runs Goose inside Read-Write `box` at `/opt/circulex/workspace`, deterministic checks execute via `verify_repository`, and `VerificationRunner` audits diffs inside Read-Only `box` to produce `.circulex/verification_verdict.json`, `PR.md`, and `commit_messages.json`.
+5. **Push, Open PR & Upload Report (Outer Runtime):**
+   - Fetches a fresh token if needed, pushes commits and opens PRs **only** for repositories with actual changes (returning `[]` when a circular produces `db_only` `ParameterProposal`s), uploads `BankComplianceReport` to `s3://{AWS_S3_BUCKET_NAME}/reports/{team_id}/{circular_id}/compliance_report.json`, and returns `list[PullRequestResult]` from `run_compliance_pipeline`.
+   - `circulex-backend`'s control-plane activity `record_circular_pull_requests` persists those PR details into `circular_repositories` (or sets `awaiting_review` for `db_only`) so incoming GitHub PR review/merge webhooks route back to the Temporal workflow.
