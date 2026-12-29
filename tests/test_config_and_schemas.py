@@ -1,10 +1,15 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from runtime.config import Settings, settings
 from runtime.schemas import (
     ApplyPrFeedbackInput,
+    ImplementationSpec,
+    ObligationMapping,
+    ParameterProposal,
+    PolicyMappingSpec,
     PullRequestResult,
     RepoTaskSpec,
     RepoVerificationVerdict,
@@ -113,3 +118,59 @@ def test_repo_task_spec_normalizes_unsplit_check_commands() -> None:
         ["uv", "run", "pytest"],
         ["npm", "test"],
     ]
+
+
+def test_policy_mapping_spec_drops_empty_proposals_and_placeholders() -> None:
+    with pytest.raises(ValidationError):
+        ParameterProposal(
+            policy_id="",
+            parameter_key="   ",
+            current_value="",
+            proposed_value="",
+        )
+
+    spec = PolicyMappingSpec.model_validate(
+        {
+            "mappings": [
+                {
+                    "clause_id": "1",
+                    "bank_policy_ref": "",
+                    "current_rule_summary": "",
+                    "required_change": "",
+                    "parameter_proposal": {
+                        "policy_id": "",
+                        "parameter_key": "",
+                        "current_value": "",
+                        "proposed_value": "",
+                    },
+                },
+                {
+                    "clause_id": "2",
+                    "bank_policy_ref": "KYC-01",
+                    "current_rule_summary": "Annual review",
+                    "required_change": "Semi-annual review",
+                    "parameter_proposal": {
+                        "policy_id": "KYC-01",
+                        "parameter_key": "",
+                        "current_value": "12",
+                        "proposed_value": "6",
+                    },
+                },
+            ],
+            "impact_analysis": "   ",
+        }
+    )
+    assert len(spec.mappings) == 1
+    assert spec.mappings[0].clause_id == "2"
+    assert spec.mappings[0].parameter_proposal is None
+    assert spec.impact_analysis == ""
+
+    impl = ImplementationSpec.model_validate(spec.model_dump())
+    assert len(impl.mappings) == 1
+    assert impl.mappings[0] == ObligationMapping(
+        clause_id="2",
+        bank_policy_ref="KYC-01",
+        current_rule_summary="Annual review",
+        required_change="Semi-annual review",
+        parameter_proposal=None,
+    )

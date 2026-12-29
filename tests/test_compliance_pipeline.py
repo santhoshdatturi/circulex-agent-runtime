@@ -673,3 +673,64 @@ async def test_compliance_pipeline_raises_structured_no_changes_and_partial_pr_e
     assert len(detail["failed_repos"]) == 1
     assert detail["failed_repos"][0]["repository_id"] == "r2"
 
+
+async def test_compliance_pipeline_fails_when_placeholder_mappings_have_no_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    circular_file = tmp_path / "circulars" / "circ-empty" / "rbi.txt"
+    circular_file.parent.mkdir(parents=True)
+    circular_file.write_text("# Clause 1\nUpdate KYC rules.", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cp_module, "download_circular", AsyncMock(return_value=circular_file)
+    )
+    upload_mock = AsyncMock(return_value="https://s3.example.com/report.json")
+    monkeypatch.setattr(cp_module, "upload_report_file", upload_mock)
+
+    parsed = ParsedCircular(title="KYC Update", summary="Update KYC rules.")
+    spec = ImplementationSpec.model_validate(
+        {
+            "mappings": [
+                {
+                    "clause_id": "1",
+                    "bank_policy_ref": "",
+                    "current_rule_summary": "",
+                    "required_change": "",
+                    "parameter_proposal": {
+                        "policy_id": "",
+                        "service_or_table": "",
+                        "parameter_key": "",
+                        "current_value": "",
+                        "proposed_value": "",
+                    },
+                }
+            ],
+            "impact_analysis": "",
+        }
+    )
+
+    backend = MagicMock()
+    backend.get_mcp_servers = AsyncMock(return_value=[])
+    interp = MagicMock()
+    interp.run = AsyncMock(return_value=parsed)
+    mapper = MagicMock()
+    mapper.run = AsyncMock(return_value=spec)
+
+    with pytest.raises(ApplicationError) as exc_info:
+        await cp_module.run_compliance_pipeline_impl(
+            RunCompliancePipelineInput(
+                circular_id="circ-empty",
+                s3_object_key="circulars/team-1/rbi.txt",
+                repositories=[],
+            ),
+            backend=backend,
+            interpreter=interp,
+            policy_mapper=mapper,
+            coding_runner=MagicMock(),
+            verification_runner=MagicMock(),
+        )
+
+    assert exc_info.value.non_retryable is True
+    assert exc_info.value.type == "no_changes_produced"
+    upload_mock.assert_not_awaited()

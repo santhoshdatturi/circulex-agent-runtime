@@ -1,8 +1,19 @@
 import shlex
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 def normalize_command_argv(command: Sequence[str] | str) -> list[str]:
@@ -94,18 +105,22 @@ class ParameterProposal(BaseModel):
     from regulatory obligations (without guessing repository or code scope).
     """
 
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     proposal_id: str = ""
-    policy_id: str
+    policy_id: NonEmptyStr
     service_or_table: str = ""
-    parameter_key: str
-    current_value: str
-    proposed_value: str
+    parameter_key: NonEmptyStr
+    current_value: NonEmptyStr
+    proposed_value: NonEmptyStr
     unit: str = ""
     rationale: str = ""
 
 
 class ObligationMapping(BaseModel):
     """Maps a regulatory clause to bank policies/parameters discovered via MCP."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
 
     clause_id: str
     bank_policy_ref: str
@@ -114,6 +129,33 @@ class ObligationMapping(BaseModel):
     required_change: str
     parameter_proposal: ParameterProposal | None = None
 
+    @field_validator("parameter_proposal", mode="before")
+    @classmethod
+    def _drop_incomplete_proposal(cls, value: object) -> object:
+        if value is None or isinstance(value, ParameterProposal):
+            return value
+        if isinstance(value, dict):
+            try:
+                return ParameterProposal.model_validate(value)
+            except ValidationError:
+                return None
+        return value
+
+    @field_validator("mcp_source", mode="after")
+    @classmethod
+    def _empty_mcp_source_to_none(cls, value: str | None) -> str | None:
+        return value or None
+
+    @property
+    def is_substantive(self) -> bool:
+        """Return True when the mapping contains actual policy/rule content beyond a bare clause ID."""
+        return bool(
+            self.bank_policy_ref
+            or self.current_rule_summary
+            or self.required_change
+            or self.parameter_proposal is not None
+        )
+
 
 class PolicyMappingSpec(BaseModel):
     """
@@ -121,8 +163,15 @@ class PolicyMappingSpec(BaseModel):
     `PolicyMapperAgent` (decoupled from repository files, tests, and check commands).
     """
 
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     mappings: list[ObligationMapping] = Field(default_factory=list)
     impact_analysis: str = ""
+
+    @model_validator(mode="after")
+    def _drop_empty_placeholder_mappings(self) -> "PolicyMappingSpec":
+        self.mappings = [m for m in self.mappings if m.is_substantive]
+        return self
 
 
 class RepoTaskSpec(BaseModel):

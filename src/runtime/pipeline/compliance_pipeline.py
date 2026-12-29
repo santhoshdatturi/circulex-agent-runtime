@@ -400,9 +400,9 @@ async def _write_and_upload_report(
     team_id: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
+    proposals: list[ReportParameterProposal],
     has_code_changes: bool,
 ) -> None:
-    proposals = _build_report_parameter_proposals(spec)
     report = BankComplianceReport(
         circular_id=circular_id,
         team_id=team_id,
@@ -543,10 +543,8 @@ async def run_compliance_pipeline_impl(
             for full_name in repo_dirs
             if verifications[full_name].changed_files
         ]
-        proposal_count = sum(
-            1 for m in spec.mappings if m.parameter_proposal is not None
-        )
-        if not modified_repos and proposal_count == 0:
+        proposals = _build_report_parameter_proposals(spec)
+        if not modified_repos and not proposals:
             raise_pipeline_error(
                 "no_changes_produced",
                 "Analysis completed without producing repository changes or parameter proposals.",
@@ -578,6 +576,7 @@ async def run_compliance_pipeline_impl(
                 team_id=_extract_team_id(payload.s3_object_key),
                 parsed=parsed,
                 spec=spec,
+                proposals=proposals,
                 has_code_changes=bool(modified_repos),
             )
         return pr_results
