@@ -180,8 +180,38 @@ async def _prepare_repositories(
     return repo_dirs
 
 
+async def _write_and_upload_implementation_spec(
+    *,
+    circular_id: str,
+    team_id: str,
+    content: str,
+) -> None:
+    spec_path = settings.reports_dir / "implementation_spec.md"
+
+    def _write_spec() -> None:
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text(content, encoding="utf-8")
+
+    try:
+        await asyncio.to_thread(_write_spec)
+        await upload_report_file(
+            spec_path,
+            team_id=team_id,
+            circular_id=circular_id,
+            filename="implementation_spec.md",
+        )
+    except Exception:
+        logger.warning(
+            "Failed uploading implementation spec for circular_id=%s",
+            circular_id,
+            exc_info=True,
+        )
+
+
 async def _run_coding_and_verification(
     *,
+    circular_id: str,
+    team_id: str,
     parsed: ParsedCircular,
     spec: ImplementationSpec,
     repo_dirs: dict[str, Path],
@@ -209,6 +239,12 @@ async def _run_coding_and_verification(
             detected_commands=detected_commands,
             previous_failures=previous_failures,
         )
+        if attempt == 1:
+            await _write_and_upload_implementation_spec(
+                circular_id=circular_id,
+                team_id=team_id,
+                content=task_md,
+            )
         async with pipeline_step(
             "coding_agent_failed",
             "Automated code generation failed while implementing circular changes.",
@@ -402,14 +438,16 @@ async def _write_and_upload_report(
     spec: ImplementationSpec,
     proposals: list[ReportParameterProposal],
     has_code_changes: bool,
-) -> None:
+    opened_prs: list[PullRequestResult] | None = None,
+) -> Literal["db_only", "code_and_db", "code_only"]:
+    change_scope = _resolve_report_change_scope(
+        has_code_changes=has_code_changes,
+        has_parameter_proposals=bool(proposals),
+    )
     report = BankComplianceReport(
         circular_id=circular_id,
         team_id=team_id,
-        change_scope=_resolve_report_change_scope(
-            has_code_changes=has_code_changes,
-            has_parameter_proposals=bool(proposals),
-        ),
+        change_scope=change_scope,
         summary=parsed.summary,
         clause_references=[c.clause_id for c in parsed.clauses],
         obligation_mappings=list(spec.mappings),
@@ -422,8 +460,15 @@ async def _write_and_upload_report(
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
-    await asyncio.to_thread(_write_report)
-    await upload_report_file(report_path, team_id=team_id, circular_id=circular_id)
+    async with pipeline_step(
+        "report_upload_failed",
+        "Failed to save the generated compliance report.",
+        internal_prefix="Compliance report upload failed",
+        opened_prs=opened_prs,
+    ):
+        await asyncio.to_thread(_write_report)
+        await upload_report_file(report_path, team_id=team_id, circular_id=circular_id)
+    return change_scope
 
 
 async def run_compliance_pipeline_impl(
@@ -513,6 +558,21 @@ async def run_compliance_pipeline_impl(
             await checkpoints.save("02_implementation_spec", spec)
             await usage_tracker.flush(backend_client)
 
+        team_id = _extract_team_id(payload.s3_object_key)
+        proposals = _build_report_parameter_proposals(spec)
+        uploaded_report_scope: Literal["db_only", "code_and_db", "code_only"] | None = (
+            None
+        )
+        if spec.mappings:
+            uploaded_report_scope = await _write_and_upload_report(
+                circular_id=payload.circular_id,
+                team_id=team_id,
+                parsed=parsed,
+                spec=spec,
+                proposals=proposals,
+                has_code_changes=False,
+            )
+
         branch_name = build_circular_branch_name(
             circular_id=payload.circular_id,
             title=parsed.title,
@@ -528,6 +588,8 @@ async def run_compliance_pipeline_impl(
         )
 
         verifications, pr_bodies = await _run_coding_and_verification(
+            circular_id=payload.circular_id,
+            team_id=team_id,
             parsed=parsed,
             spec=spec,
             repo_dirs=repo_dirs,
@@ -543,7 +605,6 @@ async def run_compliance_pipeline_impl(
             for full_name in repo_dirs
             if verifications[full_name].changed_files
         ]
-        proposals = _build_report_parameter_proposals(spec)
         if not modified_repos and not proposals:
             raise_pipeline_error(
                 "no_changes_produced",
@@ -565,18 +626,18 @@ async def run_compliance_pipeline_impl(
                 git=git,
                 github=github,
             )
-        async with pipeline_step(
-            "report_upload_failed",
-            "Failed to save the generated compliance report.",
-            internal_prefix="Compliance report upload failed",
-            opened_prs=pr_results,
-        ):
+        final_report_scope = _resolve_report_change_scope(
+            has_code_changes=bool(modified_repos),
+            has_parameter_proposals=bool(proposals),
+        )
+        if uploaded_report_scope != final_report_scope:
             await _write_and_upload_report(
                 circular_id=payload.circular_id,
-                team_id=_extract_team_id(payload.s3_object_key),
+                team_id=team_id,
                 parsed=parsed,
                 spec=spec,
                 proposals=proposals,
                 has_code_changes=bool(modified_repos),
+                opened_prs=pr_results,
             )
         return pr_results

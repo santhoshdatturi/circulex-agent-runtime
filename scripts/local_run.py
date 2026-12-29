@@ -731,6 +731,15 @@ async def _run_local(
         return await asyncio.to_thread(_copy)
 
     async def _local_upload(local_path: Path, **kwargs: object) -> str:
+        if local_path.name == "implementation_spec.md":
+            print(f"[LOCAL SPEC] Saved implementation spec to: {local_path}")
+            spec_text = await asyncio.to_thread(
+                local_path.read_text, encoding="utf-8"
+            )
+            if spec_text.strip():
+                print(f"[LOCAL SPEC]\n{spec_text.strip()}\n[/LOCAL SPEC]")
+            return f"local://{kwargs.get('circular_id')}/{local_path.name}"
+
         print(f"[LOCAL REPORT] Saved bank-facing report to: {local_path}")
 
         def _summarize() -> str | None:

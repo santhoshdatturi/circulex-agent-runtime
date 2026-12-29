@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -216,7 +217,14 @@ async def test_compliance_pipeline_opens_pr_only_for_modified_repos(
     )
     assert (settings.state_dir / "01_parsed_circular.json").exists()
     assert (settings.state_dir / "02_implementation_spec.json").exists()
-    upload_mock.assert_awaited_once()
+    assert upload_mock.await_count == 2
+    uploaded_filenames = [
+        call.kwargs.get("filename") for call in upload_mock.await_args_list
+    ]
+    assert uploaded_filenames == [None, "implementation_spec.md"]
+    spec_md = (settings.reports_dir / "implementation_spec.md").read_text("utf-8")
+    assert "# Regulatory Compliance Implementation Task" in spec_md
+    assert "3.1" in spec_md
     verifier.run.assert_awaited_once()
 
     assert (
@@ -544,6 +552,11 @@ async def test_compliance_pipeline_raises_structured_no_changes_and_partial_pr_e
     monkeypatch.setattr(
         cp_module, "download_circular", AsyncMock(return_value=circular_file)
     )
+    monkeypatch.setattr(
+        cp_module,
+        "upload_report_file",
+        AsyncMock(return_value="reports/team-1/circ-123/implementation_spec.md"),
+    )
     monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
 
     parsed = ParsedCircular(title="Notice", summary="Informational.")
@@ -734,3 +747,154 @@ async def test_compliance_pipeline_fails_when_placeholder_mappings_have_no_chang
     assert exc_info.value.non_retryable is True
     assert exc_info.value.type == "no_changes_produced"
     upload_mock.assert_not_awaited()
+
+
+async def test_compliance_pipeline_uploads_draft_report_before_coding_and_updates_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_settings(monkeypatch, tmp_path)
+    circular_file = tmp_path / "circulars" / "circ-123" / "rbi.txt"
+    circular_file.parent.mkdir(parents=True)
+    circular_file.write_text("# Clause 4.1\nCool-off cap 25,000 INR", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cp_module, "download_circular", AsyncMock(return_value=circular_file)
+    )
+    monkeypatch.setattr(
+        cp_module,
+        "upload_report_file",
+        AsyncMock(return_value="reports/team-1/circ-123/implementation_spec.md"),
+    )
+    monkeypatch.setattr(cp_module, "prepare_repo_toolchain", AsyncMock(return_value=[]))
+
+    uploaded_scopes: list[str] = []
+    uploaded_specs: list[str] = []
+
+    async def _fake_upload(
+        local_path: Path,
+        *,
+        team_id: str,
+        circular_id: str,
+        filename: str | None = None,
+    ) -> str:
+        raw_content = await asyncio.to_thread(local_path.read_text, encoding="utf-8")
+        if filename == "implementation_spec.md":
+            uploaded_specs.append(raw_content)
+            return f"reports/{team_id}/{circular_id}/{filename}"
+        report = BankComplianceReport.model_validate_json(raw_content)
+        uploaded_scopes.append(report.change_scope)
+        return f"reports/{team_id}/{circular_id}/compliance_report.json"
+
+    upload_mock = AsyncMock(side_effect=_fake_upload)
+    monkeypatch.setattr(cp_module, "upload_report_file", upload_mock)
+
+    parsed = ParsedCircular(
+        title="UPI Cool-Off Cap",
+        summary="Reduce cool-off cap to 25,000 INR.",
+        clauses=[
+            RegulatoryClause(
+                clause_id="4.1",
+                title="Cool-Off Cap",
+                summary="25,000 INR max.",
+                obligation_type="threshold",
+            )
+        ],
+    )
+    spec = ImplementationSpec(
+        mappings=[
+            ObligationMapping(
+                clause_id="4.1",
+                bank_policy_ref="UPI-301",
+                mcp_source="payments__get_policy_detail",
+                current_rule_summary="50,000 INR",
+                required_change="25,000 INR",
+                parameter_proposal=ParameterProposal(
+                    policy_id="UPI-301",
+                    service_or_table="beneficiary_transfer_limits.max_amount_inr",
+                    parameter_key="UPI_NEW_PAYEE_CAP_INR",
+                    current_value="50000",
+                    proposed_value="25000",
+                    unit="INR",
+                    rationale="RBI Clause 4.1 lowers cool-off transaction cap.",
+                ),
+            )
+        ],
+        impact_analysis="Requires DB threshold update and code validation.",
+    )
+
+    backend = MagicMock()
+    backend.get_mcp_servers = AsyncMock(return_value=[])
+    backend.get_token_for_repository = AsyncMock(return_value="ghs_tok")
+    git_ops = MagicMock()
+    git_ops.clone_or_checkout = AsyncMock(
+        side_effect=lambda **kw: tmp_path / "workspace" / kw["full_name"].split("/")[-1]
+    )
+    git_ops.commit_and_push = AsyncMock(return_value=True)
+    pr_client = MagicMock()
+    pr_client.ensure_pull_request = AsyncMock(
+        return_value=(88, "https://github.com/bank-org/core-rules/pull/88")
+    )
+    interp = MagicMock()
+    interp.run = AsyncMock(return_value=parsed)
+    mapper = MagicMock()
+    mapper.run = AsyncMock(return_value=spec)
+
+    async def _assert_draft_uploaded_before_coding(_task_md: str) -> CommandCheckResult:
+        assert uploaded_scopes == ["db_only"]
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    runner = MagicMock()
+    runner.run = AsyncMock(side_effect=_assert_draft_uploaded_before_coding)
+
+    async def _fake_verifier_pass(_task_md: str) -> CommandCheckResult:
+        _write_verdict(
+            passed=True,
+            summary="Verified code update.",
+            repos=[
+                {
+                    "repo_full_name": "bank-org/core-rules",
+                    "passed": True,
+                    "summary": "ok",
+                }
+            ],
+        )
+        return CommandCheckResult(command=["box"], exit_code=0)
+
+    verifier = MagicMock()
+    verifier.run = AsyncMock(side_effect=_fake_verifier_pass)
+    monkeypatch.setattr(
+        cp_module,
+        "verify_repository",
+        AsyncMock(
+            return_value=VerificationResult(
+                repo_full_name="bank-org/core-rules",
+                passed=True,
+                status="passed",
+                changed_files=["rules.py"],
+            )
+        ),
+    )
+
+    results = await cp_module.run_compliance_pipeline_impl(
+        RunCompliancePipelineInput(
+            circular_id="circ-123",
+            s3_object_key="circulars/team-1/rbi.txt",
+            repositories=[
+                TargetRepositorySpec("r1", 1, "bank-org/core-rules", "main", 99)
+            ],
+        ),
+        backend=backend,
+        git_ops=git_ops,
+        pr_client=pr_client,
+        interpreter=interp,
+        policy_mapper=mapper,
+        coding_runner=runner,
+        verification_runner=verifier,
+    )
+
+    assert len(results) == 1
+    assert uploaded_scopes == ["db_only", "code_and_db"]
+    assert len(uploaded_specs) == 1
+    assert "UPI_NEW_PAYEE_CAP_INR" in uploaded_specs[0]
+    assert upload_mock.await_count == 3
+
